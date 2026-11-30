@@ -34,6 +34,11 @@ type Options struct {
 	Run Runner
 	// Version is the running binary's version.
 	Version string
+	// BasePath mounts the whole page under a URL prefix, e.g. "/agent" behind
+	// `tailscale serve --set-path /agent`. The proxy strips the prefix, so without
+	// this the page renders absolute links that point outside the mount and the
+	// proxy answers them with its own 404.
+	BasePath string
 }
 
 // Server renders the status page and its JSON endpoints. Read-only by design: the
@@ -91,8 +96,33 @@ func New(opt Options) (*Server, error) {
 	}, nil
 }
 
+// NormalizeBasePath cleans a mount prefix: "" or "/" mean the root, anything else
+// gets exactly one leading and no trailing slash.
+func NormalizeBasePath(p string) string {
+	p = strings.TrimSpace(p)
+	p = strings.Trim(p, "/")
+	if p == "" {
+		return ""
+	}
+	return "/" + p
+}
+
 // Handler returns the router. Only GET and HEAD are served.
 func (s *Server) Handler() http.Handler {
+	mux := s.mux()
+	base := NormalizeBasePath(s.opt.BasePath)
+	if base == "" {
+		return mux
+	}
+	// ServeMux itself answers a bare /agent with a redirect to /agent/, so a human
+	// who trims the slash still lands on the page.
+	outer := http.NewServeMux()
+	outer.Handle(base+"/", http.StripPrefix(base, mux))
+	return outer
+}
+
+// mux is the page as it looks at the root of a mount.
+func (s *Server) mux() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /", s.handleDashboard)
 	mux.HandleFunc("GET /healthz", s.handleHealth)
@@ -148,6 +178,7 @@ type RepoView struct {
 // Dashboard is the whole page.
 type Dashboard struct {
 	Version    string     `json:"version"`
+	BasePath   string     `json:"base_path"`
 	Generated  time.Time  `json:"generated"`
 	RefreshSec int        `json:"refresh_seconds"`
 	Repos      []RepoView `json:"repos"`
@@ -158,6 +189,7 @@ type Dashboard struct {
 func (s *Server) build(ctx context.Context) Dashboard {
 	d := Dashboard{
 		Version:    VersionOrUnknown(s.opt.Version),
+		BasePath:   NormalizeBasePath(s.opt.BasePath),
 		Generated:  s.now(),
 		RefreshSec: int(s.opt.Refresh.Seconds()),
 	}

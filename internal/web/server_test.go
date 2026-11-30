@@ -336,3 +336,62 @@ func TestDashboardShowsAWaitingConversation(t *testing.T) {
 		t.Error("the page should say what unblocks it")
 	}
 }
+
+// The page is published under `tailscale serve --set-path /agent`, which strips the
+// prefix before proxying. Absolute links pointed at /api/log/… therefore left the
+// mount, and the proxy answered them with its own {"error":"not found"}.
+func TestEveryLinkStaysInsideTheMount(t *testing.T) {
+	opt, root := fixture(t)
+	opt.BasePath = "/agent/"
+	statedir := filepath.Join(root, "state", "demo")
+	if err := os.MkdirAll(filepath.Join(statedir, "conversations"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	srv, err := New(opt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := get(t, srv.Handler(), "GET", "/agent/")
+	body := rec.Body.String()
+	if rec.Code != http.StatusOK {
+		t.Fatalf("dashboard under the prefix = %d:\n%s", rec.Code, body)
+	}
+	if strings.Contains(body, `href="/api/`) {
+		t.Error(`the page still links to an absolute /api/… path, which leaves the mount`)
+	}
+	if !strings.Contains(body, "/agent/api/log/") {
+		t.Errorf("log links are not prefixed:\n%s", body)
+	}
+
+	// The endpoints answer under the prefix, and only there.
+	for _, path := range []string{"/agent/healthz", "/agent/api/status"} {
+		if rec := get(t, srv.Handler(), "GET", path); rec.Code != http.StatusOK {
+			t.Errorf("GET %s = %d, want 200", path, rec.Code)
+		}
+	}
+	rec = get(t, srv.Handler(), "GET", "/api/status")
+	if rec.Code == http.StatusOK {
+		t.Error("the unprefixed path should not be served when a base path is set")
+	}
+	// A bare mount redirects to the page, so a human who trims the slash still lands.
+	rec = get(t, srv.Handler(), "GET", "/agent")
+	if rec.Code < 300 || rec.Code >= 400 || rec.Header().Get("Location") != "/agent/" {
+		t.Errorf("GET /agent = %d → %q, want a redirect to /agent/", rec.Code, rec.Header().Get("Location"))
+	}
+}
+
+func TestNormalizeBasePath(t *testing.T) {
+	cases := map[string]string{
+		"":         "",
+		"/":        "",
+		"agent":    "/agent",
+		"/agent":   "/agent",
+		"/agent/":  "/agent",
+		" /agent/": "/agent",
+	}
+	for in, want := range cases {
+		if got := NormalizeBasePath(in); got != want {
+			t.Errorf("NormalizeBasePath(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

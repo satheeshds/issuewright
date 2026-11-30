@@ -114,7 +114,7 @@
     {{if .Attempt}}<span class="tag">attempt {{.Attempt}}</span>{{end}}
     {{if .Turns}}<span class="tag">turn {{.Turns}}</span>{{end}}
     <a href="{{.Link}}">open on GitHub</a>
-    {{if .LogName}}<a href="/api/log/{{.LogName}}?repo={{$repo.Name}}&raw=1">run log</a>{{end}}
+    {{if .LogName}}<a href="{{$.BasePath}}/api/log/{{.LogName}}?repo={{$repo.Name}}&raw=1">run log</a>{{end}}
     {{if .LabelName}}<div><span class="label"><b>{{.LabelName}}</b> — {{.LabelDo}}</span></div>{{end}}
     {{if .Detail}}<div class="detail">{{.Detail}}</div>{{end}}
     {{if .Tail}}<ul class="tail">{{range .Tail}}<li><code>{{.}}</code></li>{{end}}</ul>{{end}}
@@ -145,7 +145,7 @@
       <td>{{.DurationS}}</td>
       <td>{{money .CostUSD}}</td>
       <td>{{.ToolCount}}</td>
-      <td><a href="/api/log/{{.File}}?repo={{$repo.Name}}">log</a></td>
+      <td><a href="{{$.BasePath}}/api/log/{{.File}}?repo={{$repo.Name}}">log</a></td>
     </tr>
     {{if .LastError}}<tr><td colspan="5" class="detail">{{.LastError}}</td></tr>{{end}}
     {{end}}
