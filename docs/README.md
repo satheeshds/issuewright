@@ -250,7 +250,7 @@ the claim and the cursor — which is exactly what caused three silent stalls al
 
 | Where | How |
 | --- | --- |
-| tailnet (this box) | `tailscale serve --bg --set-path /agent http://127.0.0.1:3040` **and** `AGENT_WEB_BASE_PATH=/agent` (or `serve --base-path /agent`) → `https://<host>.<tailnet>.ts.net/agent` |
+| tailnet (this box) | `tailscale serve --bg --set-path /agent http://127.0.0.1:3040` → `https://<host>.<tailnet>.ts.net/agent/` (note the trailing slash) |
 | LAN | `issuewright serve --bind 0.0.0.0:3040`, same trust model as the admin UI |
 | any box, private | `issuewright serve` on loopback + `ssh -L 3040:localhost:3040 <box>` |
 | public (not advised) | put it behind Caddy/nginx with auth |
@@ -260,11 +260,18 @@ constant: `AGENT_WEB_BIND` in `agent.env` overrides it. The first deployment pic
 3030 and collided with an unrelated Pi session on the same box — the server now binds
 before it announces anything, so a taken port fails with
 `cannot listen on 127.0.0.1:3030: address already in use` instead of a restart loop
-that looks like it started. The base path is not decoration: the proxy strips `/agent` before forwarding, so the
-page cannot tell where it is mounted, and every link it renders has to be prefixed
-for it. Without it the page loads and every link — `run log`, `log`, the JSON
-endpoints — points at `/api/…` outside the mount, and the proxy answers with its own
-`{"error":"not found"}`. Serving at the root needs no flag.
+that looks like it started. **Which proxy, which setting.** Two shapes, and they are not interchangeable:
+
+| Proxy | What it does with `/agent` | What the page needs |
+| --- | --- | --- |
+| `tailscale serve --set-path /agent` | strips it — the server sees `/` | nothing: links are rendered **relative**, so the browser resolves them under `/agent/`. Visit the page with the trailing slash. |
+| nginx/Caddy `location /agent/ { proxy_pass http://127.0.0.1:3040/agent/; }` | passes it through — the server sees `/agent/…` | `serve --base-path /agent` (or `AGENT_WEB_BASE_PATH=/agent`) |
+
+Neither case needs both. Setting `--base-path` behind Tailscale is what produces a
+404 at `/agent`, because the server is then waiting for a prefix the proxy has
+already removed; leaving it unset behind a prefix-preserving proxy produces
+`{"error":"not found"}` from the proxy, because the links leave the mount. Serving at
+the root needs no flag either way.
 
 Tailscale is a recipe, not a dependency — nothing about the page needs it.
 

@@ -96,6 +96,17 @@ func New(opt Options) (*Server, error) {
 	}, nil
 }
 
+// linkPrefix turns a mount path into the string links carry. At the root it is
+// empty, so links stay relative and a stripping proxy keeps working; under an
+// explicit base path it is absolute, because there the proxy preserves the prefix
+// and relative resolution would double it.
+func linkPrefix(base string) string {
+	if base == "" {
+		return ""
+	}
+	return base + "/"
+}
+
 // NormalizeBasePath cleans a mount prefix: "" or "/" mean the root, anything else
 // gets exactly one leading and no trailing slash.
 func NormalizeBasePath(p string) string {
@@ -177,8 +188,14 @@ type RepoView struct {
 
 // Dashboard is the whole page.
 type Dashboard struct {
-	Version    string     `json:"version"`
-	BasePath   string     `json:"base_path"`
+	Version  string `json:"version"`
+	BasePath string `json:"base_path"`
+	// LinkPrefix goes in front of every internal link. Empty means "relative", which
+	// is what a prefix-stripping proxy (tailscale serve --set-path) needs: the server
+	// sees "/", cannot know where it is mounted, and lets the browser resolve
+	// "api/log/…" against the URL it actually has. Under --base-path the proxy keeps
+	// the prefix, so the link has to carry it.
+	LinkPrefix string     `json:"-"`
 	Generated  time.Time  `json:"generated"`
 	RefreshSec int        `json:"refresh_seconds"`
 	Repos      []RepoView `json:"repos"`
@@ -190,6 +207,7 @@ func (s *Server) build(ctx context.Context) Dashboard {
 	d := Dashboard{
 		Version:    VersionOrUnknown(s.opt.Version),
 		BasePath:   NormalizeBasePath(s.opt.BasePath),
+		LinkPrefix: linkPrefix(NormalizeBasePath(s.opt.BasePath)),
 		Generated:  s.now(),
 		RefreshSec: int(s.opt.Refresh.Seconds()),
 	}
