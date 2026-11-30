@@ -246,6 +246,8 @@ func cmdServe(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	cfgPath := fs.String("config", defaultConfigPath(), "fleet config file")
 	bind := fs.String("bind", envOr("AGENT_WEB_BIND", "127.0.0.1:3040"), "address to listen on")
+	basePath := fs.String("base-path", envOr("AGENT_WEB_BASE_PATH", ""),
+		"mount the page under a URL prefix, e.g. /agent for tailscale serve --set-path")
 	refresh := fs.Duration("refresh", 15*time.Second, "page refresh interval (0 disables)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -254,10 +256,12 @@ func cmdServe(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	base := web.NormalizeBasePath(*basePath)
 	srv, err := web.New(web.Options{
-		Config:  cfg,
-		Refresh: *refresh,
-		Version: version.String(),
+		Config:   cfg,
+		Refresh:  *refresh,
+		Version:  version.String(),
+		BasePath: base,
 	})
 	if err != nil {
 		return err
@@ -275,7 +279,11 @@ func cmdServe(ctx context.Context, args []string) error {
 		return fmt.Errorf("cannot listen on %s: %w (set --bind or AGENT_WEB_BIND)", *bind, err)
 	}
 	go func() {
-		fmt.Fprintf(os.Stderr, "issuewright serve: listening on http://%s (read-only)\n", *bind)
+		where := "http://" + *bind
+		if base != "" {
+			where += base + "/ (mount it with the same prefix, e.g. tailscale serve --set-path " + base + ")"
+		}
+		fmt.Fprintf(os.Stderr, "issuewright serve: listening on %s (read-only)\n", where)
 		if err := httpSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errc <- err
 		}
@@ -330,9 +338,15 @@ func cmdStatus(ctx context.Context, args []string) error {
 		fmt.Println("nothing pending")
 		return nil
 	}
-	fmt.Printf("%-14s %-7s %-6s %-12s %-14s %s\n", "REPO", "KIND", "NUM", "WORKFLOW", "STATE", "DETAIL")
+	fmt.Printf("%-14s %-7s %-6s %-12s %-14s %-5s %-8s %s\n",
+		"REPO", "KIND", "NUM", "WORKFLOW", "STATE", "TURNS", "COST", "DETAIL")
 	for _, r := range rows {
-		fmt.Printf("%-14s %-7s %-6d %-12s %-14s %s\n", r.Repo, r.Kind, r.Number, r.Workflow, r.State, r.Detail)
+		cost := "—"
+		if r.CostUSD > 0 {
+			cost = fmt.Sprintf("$%.2f", r.CostUSD)
+		}
+		fmt.Printf("%-14s %-7s %-6d %-12s %-14s %-5d %-8s %s\n",
+			r.Repo, r.Kind, r.Number, r.Workflow, r.State, r.Turns, cost, r.Detail)
 	}
 	return nil
 }
@@ -487,8 +501,8 @@ func listBrains() {
 			continue
 		}
 		c := d.Caps()
-		fmt.Printf("  %-12s resume=%-5t model=%-5t thinking=%-5t streaming=%t\n",
-			name, c.Resume, c.Model, c.Thinking, c.Streaming)
+		fmt.Printf("  %-12s conversation=%-5t resume=%-5t model=%-5t thinking=%-5t streaming=%t\n",
+			name, c.Conversation, c.Resume, c.Model, c.Thinking, c.Streaming)
 	}
 }
 
