@@ -248,6 +248,12 @@ func (s *Server) build(ctx context.Context) Dashboard {
 		if err == nil {
 			sort.Slice(claims, func(i, j int) bool { return claims[i].Started.After(claims[j].Started) })
 			for _, c := range claims {
+				if c.Number <= 0 {
+					// A claim with no target is not a job: it is a stray from a run
+					// that never got as far as knowing what it was working on. Showing
+					// it as "#0, finished" is worse than not showing it.
+					continue
+				}
 				job := s.jobView(ctx, repo, c)
 				if conv, ok := convs[fmt.Sprintf("%s#%d", c.Workflow, c.Number)]; ok {
 					job.Turns, job.CostUSD = conv.Turns, conv.CostUSD
@@ -271,6 +277,24 @@ func (s *Server) build(ctx context.Context) Dashboard {
 			view.Recent = runs
 		}
 		d.Repos = append(d.Repos, view)
+	}
+
+	// A timer with no next elapse is either broken or waiting for its own oneshot:
+	// systemd reports NEXT as empty for the whole duration of the job. The claims say
+	// which, so the page does not tell a human to restart a healthy timer.
+	for i := range d.Timers {
+		// ErrorMsg means the unit itself is missing; that is a real problem and the
+		// page should keep saying so. An empty NEXT with no error message is the
+		// busy case.
+		if !d.Timers[i].Next.IsZero() || d.Timers[i].ErrorMsg != "" {
+			continue
+		}
+		name := strings.TrimSuffix(strings.TrimPrefix(d.Timers[i].Unit, "issuewright@"), ".timer")
+		for _, repo := range d.Repos {
+			if repo.Name == name && len(repo.Running) > 0 {
+				d.Timers[i].Busy = true
+			}
+		}
 	}
 	return d
 }

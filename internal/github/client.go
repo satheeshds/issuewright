@@ -64,7 +64,10 @@ type Client interface {
 	CreateDraftPR(ctx context.Context, slug, head, base, title, body string) (PR, error)
 	UpdatePRBody(ctx context.Context, slug string, number int, body string) error
 	ReviewPR(ctx context.Context, slug string, number int, body string) error
-	CreateReview(ctx context.Context, slug string, number int, body string, comments []ReviewComment) error
+	// CreateReview posts one review. commitID pins the comments to the commit the
+	// reviewer actually read: without it GitHub validates line numbers against the
+	// current head, so a push that lands mid-review turns the whole review into a 422.
+	CreateReview(ctx context.Context, slug string, number int, commitID, body string, comments []ReviewComment) error
 
 	Comment(ctx context.Context, slug string, number int, body string) error
 	AddLabel(ctx context.Context, slug string, number int, label string) error
@@ -331,8 +334,11 @@ type ReviewComment struct {
 
 // CreateReview posts one review with inline comments. `gh pr review` cannot do
 // inline comments, so this goes through the REST API.
-func (c *CLI) CreateReview(ctx context.Context, slug string, number int, body string, comments []ReviewComment) error {
+func (c *CLI) CreateReview(ctx context.Context, slug string, number int, commitID, body string, comments []ReviewComment) error {
 	payload := map[string]any{"event": "COMMENT"}
+	if commitID != "" {
+		payload["commit_id"] = commitID
+	}
 	if strings.TrimSpace(body) != "" {
 		payload["body"] = body
 	}

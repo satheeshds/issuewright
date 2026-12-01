@@ -65,6 +65,22 @@ func containsDigit(s string) bool {
 	return false
 }
 
+// looksLikeSHA reports whether a value is a full commit id. The stale-head guard only
+// compares values it can trust: a client that reports a short or made-up head (a
+// fake, an older fixture, a field the API left out) must not make every review look
+// stale.
+func looksLikeSHA(s string) bool {
+	if len(s) != 40 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if !isHexByte(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
 // verifyClaims refuses a run whose text names a commit that the branch cannot
 // back up.
 //

@@ -732,7 +732,21 @@ func (e *Engine) dispatch(ctx context.Context, sel workflow.Selection, issue git
 			// posted by ask(), as a comment.
 			break
 		}
-		if err := e.postReview(ctx, res.Number, reviewBody, runRes.Summary, workdir, checkResults); err != nil {
+		// The head may have moved while the reviewer was reading: the model had an
+		// older diff, its line numbers are stale, and GitHub would reject the inline
+		// comments (the 422 that lost a whole review). Skip instead, and let the next
+		// tick review the new revision in the same conversation.
+		reviewed, _ := e.wts.HeadSHA(ctx, workdir)
+		if latest, gerr := e.opt.GitHub.GetPR(ctx, e.opt.Repo.Slug, res.Number); gerr == nil &&
+			looksLikeSHA(latest.HeadRefOID) && looksLikeSHA(reviewed) && latest.HeadRefOID != reviewed {
+			res.State = StateSkipped
+			res.Detail = fmt.Sprintf("a new commit landed while reviewing (%s → %s); the next tick reviews it",
+				shortSHA(reviewed), shortSHA(latest.HeadRefOID))
+			e.logf("skipping review#%d: head moved from %s to %s during the run", res.Number,
+				shortSHA(reviewed), shortSHA(latest.HeadRefOID))
+			return res
+		}
+		if err := e.postReview(ctx, res.Number, reviewBody, runRes.Summary, workdir, reviewed, checkResults); err != nil {
 			return fail(err.Error())
 		}
 		detail = "review posted"
@@ -915,10 +929,15 @@ func (e *Engine) withChecks(body string, results []checks.Result) string {
 
 // postReview turns the reviewer's output into a review with inline comments on
 // the lines it names, falling back to a single body for anything unstructured.
-func (e *Engine) postReview(ctx context.Context, number int, raw, fallback, workdir string, results []checks.Result) error {
+func (e *Engine) postReview(ctx context.Context, number int, raw, fallback, workdir, commit string, results []checks.Result) error {
 	text := raw
 	if strings.TrimSpace(text) == "" {
 		text = fallback
+	}
+	if strings.TrimSpace(text) == "" {
+		// An empty review is not a review, and GitHub rejects the POST with a 422 that
+		// says nothing useful. Refuse it here, where the message can say why.
+		return fmt.Errorf("the reviewer produced nothing to post: %s is empty and the run left no summary", prompts.ReviewFile)
 	}
 
 	rev, err := findings.Parse(text)
@@ -937,22 +956,41 @@ func (e *Engine) postReview(ctx context.Context, number int, raw, fallback, work
 	if len(rev.Findings) > 0 {
 		body = fmt.Sprintf("**%s**%s\n\n%s", findings.SummaryLine(rev.Findings), titleSuffix(rev.Title), body)
 	}
-	if len(unplaced) > 0 {
-		var b strings.Builder
-		b.WriteString(body)
-		b.WriteString("\n\n---\n\n### Findings that are not on a changed line\n")
-		for _, f := range unplaced {
-			fmt.Fprintf(&b, "\n- **%s** `%s`%s — %s\n", f.Severity, f.Path, lineSuffix(f.Line), f.Message)
-		}
-		body = b.String()
-	}
+	body = findingsInBody(body, unplaced, "Findings that are not on a changed line")
 	body = e.withChecks(body, results)
 
-	if err := e.opt.GitHub.CreateReview(ctx, e.opt.Repo.Slug, number, body, comments); err != nil {
-		return fmt.Errorf("post review: %w", err)
+	if err := e.opt.GitHub.CreateReview(ctx, e.opt.Repo.Slug, number, commit, body, comments); err != nil {
+		if len(comments) == 0 {
+			return fmt.Errorf("post review: %w", err)
+		}
+		// GitHub refused the inline list — a stale line, usually because the branch
+		// moved while the reviewer was reading it. Posting the whole review as one
+		// comment is worth more than posting nothing: the findings are the point.
+		e.logf("warning: inline review rejected (%v); posting it as one comment", err)
+		full := findingsInBody(body, rev.Findings, "Findings")
+		if rerr := e.opt.GitHub.CreateReview(ctx, e.opt.Repo.Slug, number, commit, full, nil); rerr != nil {
+			return fmt.Errorf("post review: %v (retried without inline comments: %w)", err, rerr)
+		}
+		e.logf("review posted without inline comments: %d finding(s) in the body", len(rev.Findings))
+		return nil
 	}
 	e.logf("review posted: %d inline comment(s), %d in the body", len(comments), len(unplaced))
 	return nil
+}
+
+// findingsInBody renders findings as markdown bullets under a heading, for the ones
+// GitHub will not take as inline comments.
+func findingsInBody(body string, fs []findings.Finding, heading string) string {
+	if len(fs) == 0 {
+		return body
+	}
+	var b strings.Builder
+	b.WriteString(body)
+	b.WriteString("\n\n---\n\n### " + heading + "\n")
+	for _, f := range fs {
+		fmt.Fprintf(&b, "\n- **%s** `%s`%s — %s\n", f.Severity, f.Path, lineSuffix(f.Line), f.Message)
+	}
+	return b.String()
 }
 
 // handEdits returns denylisted paths that no successful drift check regenerated.

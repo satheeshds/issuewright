@@ -409,3 +409,51 @@ func TestLinksAreRelativeWithoutABasePath(t *testing.T) {
 		t.Error("an absolute link leaves the mount when the proxy strips the prefix")
 	}
 }
+
+// While a oneshot is running, systemd reports NEXT as empty, which reads as "not
+// scheduled". A human should not be told to restart a timer that is merely busy.
+func TestBusyTimerDuringARunningJob(t *testing.T) {
+	opt, _ := fixture(t)
+	// A timer with no next elapse and a repo with a running claim.
+	opt.Run = fakeRunner(t, map[string]string{
+		"systemctl list-timers": `[{"next":0,"last":` + itoa64(time.Now().Add(-time.Minute).UnixMicro()) + `,"unit":"issuewright@demo.timer"}]`,
+	})
+	srv, err := New(opt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := srv.build(context.Background())
+	var demo Timer
+	for _, tm := range d.Timers {
+		if tm.Unit == "issuewright@demo.timer" {
+			demo = tm
+		}
+	}
+	if !demo.Busy {
+		t.Fatalf("a timer with no next elapse and a running job should be busy: %+v", demo)
+	}
+	body := get(t, srv.Handler(), "GET", "/").Body.String()
+	if !strings.Contains(body, "a job is running") {
+		t.Error("the page should say the timer is waiting for its own job")
+	}
+	if strings.Contains(body, "not scheduled") {
+		t.Error("the page called a busy timer 'not scheduled'")
+	}
+}
+
+// A claim with no target is not a job.
+func TestClaimsWithoutATargetAreNotShown(t *testing.T) {
+	opt, root := fixture(t)
+	if err := os.WriteFile(filepath.Join(root, "state", "demo", "implement-0.json"),
+		[]byte(`{"repo":"demo","workflow":"implement","number":0,"kind":"issue_label","state":"done","started_at":"2026-11-25T13:00:00Z","detail":"https://example.test/pr/1"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	srv, err := New(opt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := get(t, srv.Handler(), "GET", "/").Body.String()
+	if strings.Contains(body, "#0") {
+		t.Error("the page shows a ghost job with no target")
+	}
+}

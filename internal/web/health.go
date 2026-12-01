@@ -22,13 +22,18 @@ func ExecRunner(_ context.Context, name string, args ...string) ([]byte, error) 
 
 // Timer is one systemd timer as the page shows it.
 type Timer struct {
-	Unit     string    `json:"unit"`
-	Next     time.Time `json:"next"`
-	Last     time.Time `json:"last"`
-	NextIn   string    `json:"next_in"`
-	Overdue  bool      `json:"overdue"`
-	Invalid  bool      `json:"invalid"`
-	ErrorMsg string    `json:"error,omitempty"`
+	Unit    string    `json:"unit"`
+	Next    time.Time `json:"next"`
+	Last    time.Time `json:"last"`
+	NextIn  string    `json:"next_in"`
+	Overdue bool      `json:"overdue"`
+	Invalid bool      `json:"invalid"`
+	// Busy means the timer has no next elapse because its oneshot is still running.
+	// systemd reports NEXT as empty for the whole duration of a job, which reads as
+	// "not scheduled" and sent someone looking for a broken timer while a long
+	// implementation was simply in flight.
+	Busy     bool   `json:"busy"`
+	ErrorMsg string `json:"error,omitempty"`
 }
 
 // TokenState is what the minter left behind.
@@ -78,7 +83,10 @@ func Timers(ctx context.Context, run Runner, units []string) []Timer {
 			for _, u := range units {
 				t, ok := byUnit[u]
 				if !ok {
-					t = Timer{Unit: u, Invalid: true, Overdue: true}
+					// systemd does not list a unit it has never loaded: that is a unit
+					// that is not installed, which is a different thing from a timer
+					// that is merely waiting for its own job.
+					t = Timer{Unit: u, Invalid: true, Overdue: true, ErrorMsg: "not installed"}
 				}
 				out = append(out, finish(t, now))
 			}
