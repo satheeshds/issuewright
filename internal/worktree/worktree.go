@@ -37,6 +37,13 @@ type Options struct {
 	GhBin string
 	// GitBin defaults to "git".
 	GitBin string
+	// Committer is who the runner's commits are attributed to, e.g. the bot login.
+	//
+	// It is not decoration: git refuses to commit without an identity, and a fresh
+	// box whose agent user has no ~/.gitconfig got "empty ident name … not allowed"
+	// on every commit. Naming the bot is also more honest than whatever the machine
+	// user happens to be called.
+	Committer string
 }
 
 // Manager is the git workstation for one repo.
@@ -111,6 +118,13 @@ func (m *Manager) gitEnv() []string {
 	env := append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
 	if m.opt.Token != "" {
 		env = append(env, "GH_TOKEN="+m.opt.Token, "GITHUB_TOKEN="+m.opt.Token)
+	}
+	if who := m.opt.Committer; who != "" {
+		name := strings.TrimSuffix(who, "[bot]")
+		email := name + "@users.noreply.github.com"
+		env = append(env,
+			"GIT_AUTHOR_NAME="+name, "GIT_AUTHOR_EMAIL="+email,
+			"GIT_COMMITTER_NAME="+name, "GIT_COMMITTER_EMAIL="+email)
 	}
 	return env
 }
