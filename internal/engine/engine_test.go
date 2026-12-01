@@ -462,6 +462,9 @@ type stubDriver struct {
 	// script runs inside the worktree before anything else, for tests that need a
 	// generated file (or a commit) to exist as the agent would have left it.
 	script string
+	// afterRun runs after the agent's work, to simulate the world changing under it
+	// (a push to the same branch, a label moved by a human).
+	afterRun func()
 }
 
 func (d *stubDriver) Name() string { return "stub" }
@@ -504,6 +507,9 @@ func (d *stubDriver) Run(ctx context.Context, spec brain.Spec, log io.Writer) (b
 		if err := os.WriteFile(filepath.Join(spec.Workdir, "issuewright-stub.txt"), []byte("work\n"), 0o644); err != nil {
 			return brain.Result{Driver: "stub"}, err
 		}
+	}
+	if d.afterRun != nil {
+		d.afterRun()
 	}
 	text := d.brainText
 	if text == "" {
@@ -1614,5 +1620,114 @@ func TestProposeOnlyDropsANewWorkflowFile(t *testing.T) {
 	}
 	if diff := gitRun(t, h.cloneDir, "diff", "--name-only", "origin/main...agent/issue-171", "--", ".github/workflows"); diff != "" {
 		t.Errorf("the branch still differs in workflows: %q", diff)
+	}
+}
+
+// GitHub rejected a live review with a bare 422 and the whole review was lost. Three
+// things could cause it, and each now has a defined answer.
+func TestReviewPostsAgainstTheReviewedCommit(t *testing.T) {
+	h := newHarness(t)
+	prWithHead(t, h, 70, "feature/thing")
+	h.gh.ReviewRequests = []int{70}
+	sha := h.gh.PRs[0].HeadRefOID
+
+	drv := &stubDriver{file: prompts.ReviewFile, content: "## Summary\nfine\n"}
+	e, logs := h.engine(t, drv)
+	if _, err := e.Tick(context.Background()); err != nil {
+		t.Fatalf("Tick: %v\n%s", err, logs)
+	}
+	want := "review-inline 70 0-comments " + sha[:7]
+	if len(h.gh.CallsMatching(want)) != 1 {
+		t.Errorf("the review was not pinned to the reviewed commit: %v", h.gh.CallsMatching("review-inline"))
+	}
+}
+
+func TestReviewWithNothingToSayBlocksInsteadOfPostingAnEmptyReview(t *testing.T) {
+	h := newHarness(t)
+	prWithHead(t, h, 71, "feature/thing")
+	h.gh.ReviewRequests = []int{71}
+
+	// Nothing in REVIEW.md and nothing in the final message: the reviewer said nothing.
+	drv := &stubDriver{file: prompts.ReviewFile, content: "", brainText: " "}
+	e, logs := h.engine(t, drv)
+	results, err := e.Tick(context.Background())
+	if err != nil {
+		t.Fatalf("Tick: %v\n%s", err, logs)
+	}
+	if len(h.gh.Reviews[71]) != 0 || len(h.gh.CallsMatching("review-inline")) != 0 {
+		t.Errorf("an empty review was posted: %v", h.gh.Calls)
+	}
+	var blocked string
+	for _, r := range results {
+		if r.State == StateBlocked {
+			blocked = r.Detail
+		}
+	}
+	if !strings.Contains(blocked, "nothing to post") {
+		t.Errorf("the block should say the reviewer produced nothing: %q\n%s", blocked, logs)
+	}
+}
+
+func TestReviewFallsBackToABodyWhenInlineCommentsAreRejected(t *testing.T) {
+	h := newHarness(t)
+	prWithHead(t, h, 72, "feature/thing")
+	h.gh.ReviewRequests = []int{72}
+	review := "---\ntitle: needs work\nfindings:\n  - severity: blocking\n    path: f.txt\n    line: 1\n    message: this is off by one\n---\n## Summary\nneeds a fix\n"
+
+	drv := &stubDriver{file: prompts.ReviewFile, content: review}
+	e, logs := h.engine(t, drv)
+	// GitHub rejects any review that carries inline comments.
+	h.gh.FailOn = "review-inline 72 1-comments"
+	results, err := e.Tick(context.Background())
+	h.gh.FailOn = ""
+	if err != nil {
+		t.Fatalf("Tick: %v\n%s", err, logs)
+	}
+	if len(h.gh.Reviews[72]) != 1 {
+		t.Fatalf("the review was lost when the inline list was rejected: %v", h.gh.Calls)
+	}
+	body := h.gh.Reviews[72][0]
+	if !strings.Contains(body, "off by one") || !strings.Contains(body, "### Findings") {
+		t.Errorf("the retry should carry the finding in the body:\n%s", body)
+	}
+	for _, r := range results {
+		if r.State == StateBlocked {
+			t.Fatalf("a recoverable rejection blocked the review: %+v", results)
+		}
+	}
+}
+
+func TestStaleReviewIsSkippedWhenTheHeadMoves(t *testing.T) {
+	h := newHarness(t)
+	prWithHead(t, h, 73, "feature/thing")
+	h.gh.ReviewRequests = []int{73}
+	reviewed := h.gh.PRs[0].HeadRefOID
+
+	drv := &stubDriver{file: prompts.ReviewFile, content: "## Summary\nfine\n",
+		// A push lands while the reviewer is still reading the old diff.
+		script: "true"}
+	drv.afterRun = func() {
+		moved := strings.Repeat("b", 40)
+		h.gh.PRs[0].HeadRefOID = moved
+	}
+	e, logs := h.engine(t, drv)
+	results, err := e.Tick(context.Background())
+	if err != nil {
+		t.Fatalf("Tick: %v\n%s", err, logs)
+	}
+	if len(h.gh.CallsMatching("review-inline")) != 0 {
+		t.Errorf("a review of a superseded commit was posted: %v", h.gh.Calls)
+	}
+	var skipped string
+	for _, r := range results {
+		if r.State == StateSkipped {
+			skipped = r.Detail
+		}
+	}
+	if !strings.Contains(skipped, "a new commit landed") {
+		t.Errorf("results = %+v, want a skip that says the head moved\n%s", results, logs)
+	}
+	if !strings.HasPrefix(skipped, "a new commit landed while reviewing ("+reviewed[:7]) {
+		t.Errorf("the skip should name the commit that was read: %q", skipped)
 	}
 }

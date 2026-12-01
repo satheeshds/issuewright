@@ -273,8 +273,8 @@ func (f *Fake) UpdatePRBody(_ context.Context, _ string, number int, body string
 	return nil
 }
 
-func (f *Fake) CreateReview(_ context.Context, _ string, number int, body string, comments []ReviewComment) error {
-	if err := f.record("review-inline %d %d-comments", number, len(comments)); err != nil {
+func (f *Fake) CreateReview(_ context.Context, _ string, number int, commitID, body string, comments []ReviewComment) error {
+	if err := f.record("review-inline %d %d-comments %s", number, len(comments), short(commitID)); err != nil {
 		return err
 	}
 	f.Reviews[number] = append(f.Reviews[number], body)
@@ -352,6 +352,17 @@ func (f *Fake) PushHead(_ context.Context, _, branch string) error {
 	}
 	f.Pushed = append(f.Pushed, branch)
 	return nil
+}
+
+// short is the seven characters a human quotes, for a recorded call.
+func short(sha string) string {
+	if len(sha) > 7 {
+		return sha[:7]
+	}
+	if sha == "" {
+		return "-"
+	}
+	return sha
 }
 
 // FakeReply is one reply the engine posted.

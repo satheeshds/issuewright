@@ -60,7 +60,7 @@
       {{range .Timers}}
       <tr>
         <td>{{.Unit}}</td>
-        <td class="{{if .Overdue}}overdue{{end}}">{{if .Invalid}}<span class="state-blocked">not scheduled</span>{{else}}{{.NextIn}}{{end}}</td>
+        <td class="{{if .Overdue}}overdue{{end}}">{{if .Busy}}<span class="state-running">a job is running</span>{{else if eq .ErrorMsg "not installed"}}<span class="state-blocked">not installed</span>{{else if .Invalid}}<span class="state-blocked">not scheduled</span>{{else}}{{.NextIn}}{{end}}</td>
         <td class="meta">{{since .Last}} ago</td>
       </tr>
       {{end}}

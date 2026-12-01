@@ -239,6 +239,9 @@ only switch, and the page tells you which one:
 | --- | --- |
 | blocked issue | remove `agent:blocked` (the next tick retries) |
 | waiting for an answer | answer the question in a comment (or remove `agent:question`, which also continues it) |
+| `next: a job is running` | nothing — systemd reports no next elapse while a oneshot runs |
+| `next: not scheduled` | the timer is inactive: `systemctl enable --now 'issuewright@<repo>.timer'` |
+| a review blocked on `422` | it is gone: reviews are pinned to the commit they read, an empty one is refused, and a rejected inline list is re-posted as a body |
 | failed review | add `review:go` back |
 | blocked respond | nothing — the cursor only advances on a successful reply, so it retries itself |
 
