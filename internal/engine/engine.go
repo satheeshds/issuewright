@@ -150,6 +150,7 @@ func New(opt Options) (*Engine, error) {
 			BranchPrefix: prof.BranchPrefix,
 			Token:        tokenFor(opt.Repo),
 			GhBin:        opt.Agent.GhBin,
+			Committer:    opt.Repo.Bot,
 		}),
 		now: opt.Now,
 	}, nil

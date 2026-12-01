@@ -53,6 +53,10 @@ func newManager(t *testing.T) (*Manager, string) {
 		WorkRoot:   filepath.Join(root, "work"),
 		BaseBranch: "main",
 		CloneURL:   bare,
+		// The suite commits through CommitAll, exactly as the runner does; the
+		// identity has to come from the manager, not from the developer's ~/.gitconfig
+		// (a CI runner has none, which is how this was found).
+		Committer: "issuewright-test",
 	})
 	return m, bare
 }
@@ -630,4 +634,43 @@ func runIn(t *testing.T, dir string, args ...string) {
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("git %v: %v\n%s", args, err, out)
 	}
+}
+
+// A fresh box whose agent user has no ~/.gitconfig must still be able to commit: the
+// runner says who it is, instead of inheriting whatever the machine user is called.
+func TestCommitAllWorksWithoutAGitIdentity(t *testing.T) {
+	m, _ := newManager(t)
+	ctx := context.Background()
+	if err := m.EnsureClone(ctx, "acme/demo"); err != nil {
+		t.Fatal(err)
+	}
+	dir, _, _, err := m.EnsureIssue(ctx, 11)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "f.txt"), []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// No identity from the environment, and no global config to fall back on: the
+	// combination a CI runner has.
+	t.Setenv("GIT_AUTHOR_NAME", "")
+	t.Setenv("GIT_AUTHOR_EMAIL", "")
+	t.Setenv("GIT_COMMITTER_NAME", "")
+	t.Setenv("GIT_COMMITTER_EMAIL", "")
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
+
+	if ok, err := m.CommitAll(ctx, dir, "chore: commit without an identity"); err != nil || !ok {
+		t.Fatalf("CommitAll: ok=%v err=%v", ok, err)
+	}
+	author := strings.TrimSpace(mustGit(t, dir, "log", "-1", "--format=%an <%ae>"))
+	if author != "issuewright-test <issuewright-test@users.noreply.github.com>" {
+		t.Errorf("commit author = %q, want the configured committer", author)
+	}
+}
+
+// mustGit is runIn for the cases that need the output.
+func mustGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	return gitOutput(t, dir, args...)
 }
