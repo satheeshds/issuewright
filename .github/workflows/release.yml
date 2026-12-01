@@ -1,0 +1,90 @@
+# Release: build the binaries `deploy/provision.sh` downloads.
+#
+# Before this existed, every release was built by hand and uploaded with `gh release
+# upload`, so a merge to main produced nothing installable and every deploy started
+# with "clone the branch on the box and run go build". The asset names here are the
+# contract provision.sh depends on:
+#
+#   issuewright-linux-amd64
+#   issuewright-linux-arm64
+#   SHA256SUMS
+#
+# A tag is the release: `git tag v0.3.0 && git push origin v0.3.0`, then deploy with
+# `sudo ./deploy/provision.sh --apply --version v0.3.0 …`.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to build (must already exist), e.g. v0.3.0"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Verify
+        run: |
+          go vet ./...
+          go test ./... -count=1
+
+      - name: Build
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -eu
+          mkdir -p dist
+          # The version string is the audit trail: the status page and
+          # `issuewright version` both read it, and a run log that cannot say which
+          # build produced a change is not an audit trail.
+          for arch in amd64 arm64; do
+            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" \
+              go build -trimpath -ldflags "-s -w -X github.com/satheeshds/issuewright/internal/version.Value=${TAG}" \
+                -o "dist/issuewright-linux-${arch}" ./cmd/issuewright
+          done
+          cd dist
+          sha256sum issuewright-linux-* > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Fail if the binaries are not static
+        run: |
+          set -eu
+          for f in dist/issuewright-linux-*; do
+            # A cgo binary needs the box's libc, which is how a laptop build
+            # segfaulted on a live host.
+            if file "$f" | grep -q "dynamically linked"; then
+              echo "::error::$f is dynamically linked; build with CGO_ENABLED=0"
+              exit 1
+            fi
+            "$f" version 2>/dev/null | head -1 || true
+          done
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -eu
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --title "$TAG" \
+              --generate-notes \
+              --verify-tag
+          fi

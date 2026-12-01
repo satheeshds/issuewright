@@ -26,6 +26,7 @@ import (
 	"github.com/satheeshds/issuewright/internal/engine"
 	"github.com/satheeshds/issuewright/internal/github"
 	"github.com/satheeshds/issuewright/internal/scaffold"
+	"github.com/satheeshds/issuewright/internal/upgrade"
 	"github.com/satheeshds/issuewright/internal/version"
 	"github.com/satheeshds/issuewright/internal/web"
 	"github.com/satheeshds/issuewright/internal/workflow"
@@ -74,6 +75,8 @@ func run(args []string) error {
 		return cmdNew(args[1:])
 	case "list":
 		return cmdList(args[1:])
+	case "upgrade":
+		return cmdUpgrade(ctx, args[1:])
 	case "version", "--version", "-v":
 		fmt.Println(version.String())
 		return nil
@@ -97,6 +100,7 @@ func usage() {
   install  [--prefix DIR] [--dry-run]    install systemd units
   new      workflow|brain NAME           scaffold a plugin
   list     workflows|brains              show registered plugins
+  upgrade  [--version TAG|latest]        install a released binary, checksum verified
   version
 
 Global flags: --config PATH (default $AGENT_CONFIG or /srv/agent/config.toml)
@@ -296,6 +300,39 @@ func cmdServe(ctx context.Context, args []string) error {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	return httpSrv.Shutdown(shutdownCtx)
+}
+
+// cmdUpgrade installs a released binary over the running one. It exists because the
+// manual version of this ("clone on the box, go build, install by rename, restart the
+// web unit") has already gone wrong once: a truncated build segfaulted on `version`.
+func cmdUpgrade(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("upgrade", flag.ExitOnError)
+	version := fs.String("version", envOr("ISSUEWRIGHT_VERSION", "latest"),
+		"release tag to install, or \"latest\"")
+	repo := fs.String("repo", upgrade.DefaultRepo, "repository releases come from")
+	prefix := fs.String("prefix", upgrade.DefaultPrefix, "directory the binary is installed in")
+	dry := fs.Bool("dry-run", false, "download and verify, install nothing")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	res, err := upgrade.Run(ctx, upgrade.Options{
+		Repo: *repo, Version: *version, Prefix: *prefix,
+		Token: os.Getenv("GH_TOKEN"), Log: os.Stderr, DryRun: *dry,
+	})
+	if err != nil {
+		return err
+	}
+	if res.DryRun {
+		fmt.Printf("would install %s to %s\n", res.Version, res.Path)
+		return nil
+	}
+	fmt.Printf("installed %s at %s\n", res.Version, res.Path)
+	if res.Backup != "" {
+		fmt.Printf("previous binary kept at %s (roll back with: install -m 755 %s %s)\n",
+			res.Backup, res.Backup, res.Path)
+	}
+	fmt.Println("next: systemctl restart issuewright-web.service")
+	return nil
 }
 
 func cmdStatus(ctx context.Context, args []string) error {
