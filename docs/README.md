@@ -241,6 +241,7 @@ only switch, and the page tells you which one:
 | waiting for an answer | answer the question in a comment (or remove `agent:question`, which also continues it) |
 | `next: a job is running` | nothing — systemd reports no next elapse while a oneshot runs |
 | `next: not scheduled` | the timer is inactive: `systemctl enable --now 'issuewright@<repo>.timer'` |
+| a review stuck in a comment loop | fixed: suppression checks the review's own labels, `review:go` is consumed by the block, and an identical failure is not commented twice |
 | a review blocked on `422` | it is gone: reviews are pinned to the commit they read, an empty one is refused, and a rejected inline list is re-posted as a body |
 | `push … non-fast-forward` | someone pushed to the branch; the runner now fetches, rebases and retries once. A conflict blocks and names the files |
 | `review worktree … holds unpublished work` | that message is gone: the work is kept as `state/<repo>/review-<sha>.patch` and the review proceeds |

@@ -232,9 +232,29 @@ func (e *Engine) turn(ctx context.Context, job turnJob) Result {
 
 	sel, issue, pr, err := e.loadTarget(ctx, wf, conv)
 	if err != nil {
-		return e.blocked(res, wf.Perms(), err)
+		out := e.blocked(res, wf.Perms(), err)
+		e.saveConversation(&conv, state.ConversationBlocked, job.comments, 0)
+		return out
 	}
-	return e.dispatch(ctx, sel, issue, pr, job.comments)
+	out := e.dispatch(ctx, sel, issue, pr, job.comments)
+	if out.State == StateBlocked {
+		// A turn that blocked before dispatch could save (a broken worktree, an
+		// unreadable profile) must still consume its comments, or the next tick takes
+		// the same turn and blocks again — a comment every tick, forever.
+		conv, ok, _ := e.store.LoadConversation(e.opt.Repo.Name, conv.Workflow, conv.Number)
+		if ok {
+			unseen := false
+			for _, c := range job.comments {
+				if !conv.Seen(c.ID) {
+					unseen = true
+				}
+			}
+			if unseen {
+				e.saveConversation(&conv, state.ConversationBlocked, job.comments, 0)
+			}
+		}
+	}
+	return out
 }
 
 // loadTarget fetches the issue or pull request a conversation is about, and the
