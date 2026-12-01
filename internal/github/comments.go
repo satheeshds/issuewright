@@ -148,8 +148,16 @@ func (c *CLI) ListCommentThreads(ctx context.Context, slug string, pr int) ([]Co
 // cost more than it tells us. Filtering by id rather than by timestamp keeps the
 // cursor exact even when two comments share a second.
 func (c *CLI) ListComments(ctx context.Context, slug string, number, afterID int) ([]Comment, error) {
-	out, err := c.gh(ctx, "api", fmt.Sprintf("repos/%s/issues/%d/comments", slug, number),
-		"-f", "per_page=100", "-f", "sort=created", "-f", "direction=desc")
+	// Query parameters go in the URL, with an explicit GET.
+	//
+	// `gh api -f k=v` does not add a query parameter: it switches the request to POST
+	// with a JSON body. On this endpoint POST means "create a comment", which fails
+	// with 422 "body wasn't supplied" — so every turn scan errored and every
+	// conversation waiting for an answer was skipped, once per tick, with only a
+	// warning in the journal. A fake `gh` cannot catch this: it matches argv, not
+	// HTTP semantics.
+	endpoint := fmt.Sprintf("repos/%s/issues/%d/comments?per_page=100&sort=created&direction=desc", slug, number)
+	out, err := c.gh(ctx, "api", "--method", "GET", endpoint)
 	if err != nil {
 		return nil, err
 	}
