@@ -185,6 +185,22 @@ else
 	if [ "$APPLY" = 1 ]; then
 		tmp=$(mktemp)
 		curl -fsSL "$url" -o "$tmp" || die "download failed: $url"
+		# The release publishes SHA256SUMS beside the binaries. Verifying it turns "a
+		# truncated download" from a segfault at startup into a message here.
+		sums=$(mktemp)
+		if curl -fsSL "https://github.com/satheeshds/issuewright/releases/download/${VERSION}/SHA256SUMS" -o "$sums" 2>/dev/null; then
+			want=$(awk -v f="issuewright-linux-${arch}" '$2 == f {print $1}' "$sums")
+			if [ -n "$want" ]; then
+				got=$(sha256sum "$tmp" | awk '{print $1}')
+				[ "$got" = "$want" ] || { rm -f "$tmp" "$sums"; die "checksum mismatch for issuewright-linux-${arch}: got $got, want $want"; }
+				note "checksum ok ($want)"
+			else
+				note "SHA256SUMS has no entry for issuewright-linux-${arch}; skipping verification"
+			fi
+		else
+			note "no SHA256SUMS for ${VERSION}; skipping verification"
+		fi
+		rm -f "$sums"
 		# Write beside the target and rename: replacing a binary that a running
 		# service executes fails with "text file busy" (and a plain `curl -o` leaves
 		# it truncated). A rename swaps the inode; the running process keeps the old

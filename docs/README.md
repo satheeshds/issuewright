@@ -280,20 +280,36 @@ Tailscale is a recipe, not a dependency — nothing about the page needs it.
 
 ### Upgrading the binary on a live box
 
-Replace it by rename, never by writing over it: the web service and a tick may be
-executing that file, and a plain download fails with
-`curl: (23) client returned ERROR on write` / `Text file busy`, leaving a truncated
-binary behind.
-
 ```bash
-sudo curl -fsSL https://github.com/satheeshds/issuewright/releases/download/<tag>/issuewright-linux-amd64 -o /tmp/issuewright
-sudo install -m 755 /tmp/issuewright /usr/local/bin/issuewright.new
-sudo mv -f /usr/local/bin/issuewright.new /usr/local/bin/issuewright
-sudo systemctl restart issuewright-web        # optional: the unit picks it up on restart
+sudo issuewright upgrade                 # newest release
+sudo issuewright upgrade --version v0.3.0
+sudo issuewright upgrade --dry-run       # download + verify, install nothing
+sudo systemctl restart issuewright-web   # the page is served by the old process
 ```
 
-`provision.sh` does exactly this. A running process keeps the old inode, so nothing
-has to be stopped first.
+It downloads the asset for this machine's architecture, **verifies it against the
+release's `SHA256SUMS`**, writes `issuewright.new` beside the target and renames it
+into place — never over it. A tick or the web service may be executing that file, and
+overwriting a running binary fails with `Text file busy` or, worse, leaves a truncated
+file that segfaults at startup (this happened once). Rename swaps the inode; the
+running process keeps the old one. The previous binary is kept at
+`/usr/local/bin/issuewright.prev`, and the command prints the one-line rollback.
+
+Nothing needs stopping: a tick in flight finishes on the old binary, and the next
+timer tick runs the new one. Set `ISSUEWRIGHT_VERSION` to pin the default.
+
+### Releasing
+
+`.github/workflows/release.yml` builds and publishes on a tag:
+
+```bash
+git tag v0.3.0 && git push origin v0.3.0     # → vet, test, build amd64+arm64, publish
+```
+
+It refuses to publish a dynamically linked binary (`CGO_ENABLED=0` or nothing), and
+uploads `issuewright-linux-amd64`, `issuewright-linux-arm64` and `SHA256SUMS` — the
+exact names `issuewright upgrade` and `provision.sh` download. Merging to `main`
+publishes nothing on purpose: a release is a deliberate tag.
 
 ## What happens on a run
 
