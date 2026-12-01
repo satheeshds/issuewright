@@ -1731,3 +1731,92 @@ func TestStaleReviewIsSkippedWhenTheHeadMoves(t *testing.T) {
 		t.Errorf("the skip should name the commit that was read: %q", skipped)
 	}
 }
+
+// The live #51: a human pushed to the bot's branch while the run was in flight, so the
+// push was rejected and the run ended with a raw non-fast-forward after all the work was
+// done. A rejection is now a rebase and one more try.
+func TestPushRejectedByAMovedBranchIsRebasedAndRetried(t *testing.T) {
+	h := newHarness(t)
+	h.addIssue(80, "Add metrics", "instrument the API")
+	dir := filepath.Join(h.agent.Workroot, "demo", "issue-80")
+
+	drv := &stubDriver{file: prompts.SummaryFile, content: "## What changed\n- first\n"}
+	drv.afterRun = func() {
+		// Our branch reaches the remote, then a human commits on top of it while the
+		// agent is still finishing — the exact race that blocked #51.
+		gitRun(t, dir, "push", "-q", "origin", "agent/issue-80")
+		work := filepath.Join(t.TempDir(), "human")
+		gitRun(t, filepath.Dir(work), "clone", "-q", h.bare, work)
+		gitRun(t, work, "checkout", "-q", "-b", "agent/issue-80", "origin/agent/issue-80")
+		if err := os.WriteFile(filepath.Join(work, "theirs.txt"), []byte("y\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, work, "add", "-A")
+		gitRun(t, work, "commit", "-qm", "human: changed the ci")
+		gitRun(t, work, "push", "-q", "origin", "agent/issue-80")
+	}
+	h.gh.FailOnce = "push agent/issue-80"
+
+	e, logs := h.engine(t, drv)
+	results, err := e.Tick(context.Background())
+	if err != nil {
+		t.Fatalf("Tick: %v\n%s", err, logs)
+	}
+	var blocked string
+	for _, r := range results {
+		if r.State == StateBlocked {
+			blocked = r.Detail
+		}
+	}
+	if blocked != "" {
+		t.Fatalf("a moved branch blocked the run: %s\n%s", blocked, logs)
+	}
+	if got := len(h.gh.CallsMatching("push agent/issue-80")); got != 2 {
+		t.Errorf("the push was attempted %d time(s), want a retry: %v", got, h.gh.CallsMatching("push agent/issue-80"))
+	}
+	// The human's commit is in the branch, with our work on top of it.
+	if _, err := os.Stat(filepath.Join(dir, "theirs.txt")); err != nil {
+		t.Errorf("the human's commit was not brought in: %v", err)
+	}
+	log := gitRun(t, dir, "log", "--oneline", "-3")
+	if !strings.Contains(log, "human: changed the ci") {
+		t.Errorf("history does not contain the human's commit:\n%s", log)
+	}
+	if !strings.Contains(log, "leftover work for #80") {
+		t.Errorf("our commit is not on top:\n%s", log)
+	}
+}
+
+// Reviewing a branch its own implement run has not finished is a race by
+// construction: the reviewer reads one revision, the author pushes another.
+func TestReviewWaitsForTheAuthorToFinish(t *testing.T) {
+	h := newHarness(t)
+	h.addIssue(81, "Add metrics", "instrument it", "agent:in-progress")
+	prWithHead(t, h, 81, "agent/issue-81")
+	h.gh.PRs[len(h.gh.PRs)-1].Labels = []string{"review:go"}
+
+	drv := newConversationDriver(summaryStep("reviewed"))
+	e, logs := h.engine(t, drv)
+	if err := e.store.SaveConversation(state.Conversation{
+		Repo: h.repo.Name, Workflow: "implement", Number: 81,
+		SessionID: state.SessionIDFor(h.repo.Name, "implement", 81, 0),
+		Branch:    "agent/issue-81", State: state.ConversationWorking, Turns: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	tick := h.ticker(t, e, logs)
+	results := tick()
+
+	if len(drv.calls) != 0 {
+		t.Errorf("the review ran while the author was working: %d runs", len(drv.calls))
+	}
+	var skipped string
+	for _, r := range results {
+		if r.Workflow == "review" {
+			skipped = r.Detail
+		}
+	}
+	if !strings.Contains(skipped, "author is mid-run") {
+		t.Errorf("results = %+v, want a skip that names the author\n%s", results, logs)
+	}
+}

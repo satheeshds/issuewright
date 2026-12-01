@@ -227,7 +227,7 @@ func TestEnsureReviewIsDetached(t *testing.T) {
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("update-ref: %v\n%s", err, out)
 	}
-	reviewPath, err := m.EnsureReview(ctx, 3)
+	reviewPath, _, err := m.EnsureReview(ctx, 3)
 	if err != nil {
 		t.Fatalf("EnsureReview: %v", err)
 	}
@@ -285,7 +285,7 @@ func TestCleanupKeepsAReviewWorktreeWithLocalWork(t *testing.T) {
 		t.Fatal(err)
 	}
 	publishPullRef(t, m, 58)
-	dir, err := m.EnsureReview(ctx, 58)
+	dir, _, err := m.EnsureReview(ctx, 58)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -320,7 +320,7 @@ func TestCleanupRemovesACleanFinishedReview(t *testing.T) {
 		t.Fatal(err)
 	}
 	publishPullRef(t, m, 59)
-	dir, err := m.EnsureReview(ctx, 59)
+	dir, _, err := m.EnsureReview(ctx, 59)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -622,6 +622,19 @@ func gitOutput(t *testing.T, dir string, args ...string) string {
 	return strings.TrimSpace(string(out))
 }
 
+// runErr is runIn with the error returned instead of failing, for the cases where a
+// test wants to explain what went wrong itself.
+func runErr(t *testing.T, dir string, args ...string) (string, error) {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd.Env = append(os.Environ(),
+		"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.test",
+		"GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.test",
+		"GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null")
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
 // runIn is the suite's git: a fixed identity and no global config, so a developer's
 // own ~/.gitconfig cannot change what a test observes.
 func runIn(t *testing.T, dir string, args ...string) {
@@ -673,4 +686,144 @@ func TestCommitAllWorksWithoutAGitIdentity(t *testing.T) {
 func mustGit(t *testing.T, dir string, args ...string) string {
 	t.Helper()
 	return gitOutput(t, dir, args...)
+}
+
+// The live #51: a human pushed to the bot's branch while its worktree slept, and the
+// run ended hours later with a raw non-fast-forward. Fetching on reuse finds it first.
+func TestEnsureIssueSyncsWithABranchMovedOnTheRemote(t *testing.T) {
+	m, bare := newManager(t)
+	ctx := context.Background()
+	if err := m.EnsureClone(ctx, "acme/demo"); err != nil {
+		t.Fatal(err)
+	}
+	dir, branch, _, err := m.EnsureIssue(ctx, 51)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "ours.txt"), []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runIn(t, dir, "add", "-A")
+	runIn(t, dir, "commit", "-qm", "feat: our work")
+	runIn(t, dir, "push", "-q", "origin", branch)
+
+	// Someone else pushes on top, through another clone.
+	other := filepath.Join(t.TempDir(), "human")
+	runIn(t, filepath.Dir(other), "clone", "-q", bare, other)
+	runIn(t, other, "checkout", "-q", branch)
+	if err := os.WriteFile(filepath.Join(other, "theirs.txt"), []byte("y\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runIn(t, other, "add", "-A")
+	runIn(t, other, "commit", "-qm", "human: changed the ci")
+	runIn(t, other, "push", "-q", "origin", branch)
+
+	// Reusing the worktree brings our work on top of theirs, before any agent runs.
+	if _, _, _, err := m.EnsureIssue(ctx, 51); err != nil {
+		t.Fatalf("EnsureIssue: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "theirs.txt")); err != nil {
+		t.Errorf("the human's commit was not brought in: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "ours.txt")); err != nil {
+		t.Errorf("our work was lost: %v", err)
+	}
+	log := gitOutput(t, dir, "log", "--oneline", "-2")
+	if !strings.Contains(log, "human: changed the ci") {
+		t.Errorf("history is not ours-on-top-of-theirs:\n%s", log)
+	}
+}
+
+// A conflict is reported, not half-applied.
+func TestRebaseOntoABrokenMergeIsAborted(t *testing.T) {
+	m, bare := newManager(t)
+	ctx := context.Background()
+	if err := m.EnsureClone(ctx, "acme/demo"); err != nil {
+		t.Fatal(err)
+	}
+	dir, branch, _, err := m.EnsureIssue(ctx, 61)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Our commit, not pushed yet.
+	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("ours\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runIn(t, dir, "add", "-A")
+	runIn(t, dir, "commit", "-qm", "ours")
+
+	// The human edits the same line from the same base and pushes: now the two sides
+	// disagree about the same file, which is the case a rebase cannot settle.
+	other := filepath.Join(t.TempDir(), "human")
+	runIn(t, filepath.Dir(other), "clone", "-q", bare, other)
+	runIn(t, other, "checkout", "-q", "-b", branch, "origin/main")
+	if err := os.WriteFile(filepath.Join(other, "README.md"), []byte("theirs\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runIn(t, other, "add", "-A")
+	runIn(t, other, "commit", "-qm", "theirs")
+	runIn(t, other, "push", "-q", "origin", branch)
+
+	err = m.SyncBranch(ctx, dir, branch)
+	if err == nil {
+		t.Fatal("a conflicting remote move should be reported")
+	}
+	if !strings.Contains(err.Error(), "README.md") {
+		t.Errorf("the error should name the conflicting file: %v", err)
+	}
+	// The rebase must be undone: no half-applied state, our commit still on top.
+	out := gitOutput(t, dir, "status", "--porcelain")
+	if strings.Contains(out, "UU") || strings.Contains(out, "AA") {
+		t.Errorf("conflicted index left behind: %q", out)
+	}
+	if got := gitOutput(t, dir, "log", "--oneline", "-1"); !strings.Contains(got, "ours") {
+		t.Errorf("history was left rebased: %s", got)
+	}
+}
+
+// A review worktree remembers what it checked out, so "the PR moved" is not mistaken
+// for "someone left work here".
+func TestEnsureReviewAdvancesPastItsOwnRecordedBase(t *testing.T) {
+	m, _ := newManager(t)
+	ctx := context.Background()
+	if err := m.EnsureClone(ctx, "acme/demo"); err != nil {
+		t.Fatal(err)
+	}
+	publishPullRef(t, m, 77)
+	dir, kept, err := m.EnsureReview(ctx, 77)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kept != "" {
+		t.Fatalf("a clean checkout kept something: %s", kept)
+	}
+	at := gitOutput(t, dir, "rev-parse", "HEAD")
+
+	// The PR moves to a new commit; this worktree is still at the one we recorded.
+	work := filepath.Join(t.TempDir(), "pusher")
+	remote := gitOutput(t, m.CloneDir(), "config", "--get", "remote.origin.url")
+	// Clone the remote itself, so the commit lands where the pull ref points.
+	runIn(t, filepath.Dir(work), "clone", "-q", remote, work)
+	if err := os.WriteFile(filepath.Join(work, "new.txt"), []byte("n\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runIn(t, work, "add", "-A")
+	runIn(t, work, "commit", "-qm", "new head")
+	head := gitOutput(t, work, "rev-parse", "HEAD")
+	// The object has to exist on the remote before a pull ref can point at it.
+	runIn(t, work, "push", "-q", "origin", "HEAD:refs/heads/pr77")
+	if out, err := runErr(t, remote, "update-ref", "refs/pull/77/head", head); err != nil {
+		t.Fatalf("update-ref on %s: %v\n%s", remote, err, out)
+	}
+
+	dir2, kept2, err := m.EnsureReview(ctx, 77)
+	if err != nil {
+		t.Fatalf("EnsureReview after a move: %v", err)
+	}
+	if kept2 != "" {
+		t.Errorf("a superseded checkout should not be kept: %s", kept2)
+	}
+	if now := gitOutput(t, dir2, "rev-parse", "HEAD"); now != head {
+		t.Errorf("worktree is at %s, want the new head %s (was %s)", now[:7], head[:7], at[:7])
+	}
 }

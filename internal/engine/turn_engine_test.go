@@ -724,3 +724,34 @@ func TestReviewQuestionIsACommentNotAReview(t *testing.T) {
 		t.Errorf("review conversation state = %q", conv.State)
 	}
 }
+
+// A conversation that cannot read its comments must be visible on the page, not just
+// in one journal line. That is what made the POST-instead-of-GET bug invisible for
+// hours: the page said "waiting for an answer" while the scan was failing every tick.
+func TestAFailedCommentScanIsRecorded(t *testing.T) {
+	h := newHarness(t)
+	h.addIssue(56, "Add metrics", "instrument the API")
+	drv := newConversationDriver(summaryStep("first"))
+	e, logs := h.engine(t, drv)
+	tick := h.ticker(t, e, logs)
+	tick()
+
+	h.gh.FailOn = "list-issue-comments"
+	tick()
+	h.gh.FailOn = ""
+
+	conv := h.conversation(t, e, "implement", 56)
+	if conv.ScanError == "" {
+		t.Fatalf("the failed scan was not recorded: %+v", conv)
+	}
+	if !strings.Contains(conv.ScanError, "fake failure") {
+		t.Errorf("scan error = %q", conv.ScanError)
+	}
+
+	// And it clears once the scan works again.
+	h.gh.IssueComments[56] = []github.Comment{{ID: 9100, Author: "human", Body: "@demo-bot hello"}}
+	tick()
+	if conv := h.conversation(t, e, "implement", 56); conv.ScanError != "" {
+		t.Errorf("the scan error should clear after a good scan: %q", conv.ScanError)
+	}
+}

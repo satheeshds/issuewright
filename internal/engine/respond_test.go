@@ -285,9 +285,10 @@ func TestRespondRefusesAnInventedCommit(t *testing.T) {
 	}
 }
 
-// A review worktree with unpublished work must survive the tick that would have
-// deleted it, and must not be reopened for a review on top of it.
-func TestReviewWorktreeWithLocalWorkIsNotDeleted(t *testing.T) {
+// A review worktree holding a commit that is on no remote used to wedge the review
+// forever: the runner refused to reset it and a human had to do git surgery. It now
+// keeps the work as a patch and carries on.
+func TestReviewWorktreeWithLocalWorkIsPreservedAsAPatch(t *testing.T) {
 	h := newHarness(t)
 	prWithHead(t, h, 63, "feature/thing")
 	h.gh.ReviewRequests = []int{63}
@@ -298,10 +299,9 @@ func TestReviewWorktreeWithLocalWorkIsNotDeleted(t *testing.T) {
 		t.Fatalf("first Tick: %v\n%s", err, logs)
 	}
 	dir := filepath.Join(h.agent.Workroot, "demo", "review-63")
-	if _, err := os.Stat(dir); err != nil {
-		t.Fatalf("the review worktree should still exist: %v", err)
-	}
-	// Something unpublished appears in it, as an agent-committed fix did on the box.
+
+	// Something unpublished appears in it — an agent that committed in a read-only
+	// worktree, which is how d39e324 on the live box happened.
 	run := func(args ...string) {
 		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
 		cmd.Env = append(os.Environ(),
@@ -318,24 +318,38 @@ func TestReviewWorktreeWithLocalWorkIsNotDeleted(t *testing.T) {
 	run("add", "-A")
 	run("commit", "-qm", "fix: unpublished")
 
+	// A new head arrives, and the review runs on it.
+	pushAnotherCommit(t, h, 63, "g.txt", "y\n")
+	h.gh.PRs[0].HeadRefOID = pushAnotherCommit(t, h, 63, "h.txt", "z\n")
 	results, err := e.Tick(context.Background())
 	if err != nil {
 		t.Fatalf("second Tick: %v\n%s", err, logs)
 	}
-	if _, err := os.Stat(dir); err != nil {
-		t.Fatalf("the worktree holding unpublished work was deleted: %v\n%s", err, logs)
-	}
-	if _, err := os.Stat(filepath.Join(dir, "fix.txt")); err != nil {
-		t.Fatalf("the unpublished commit is no longer checked out: %v", err)
-	}
-	// And the review refuses to run on top of it, loudly.
-	var blocked string
 	for _, r := range results {
-		if r.State == StateBlocked {
-			blocked += r.Detail + "\n"
+		if r.Workflow == "review" && r.State == StateBlocked {
+			t.Fatalf("a stray commit blocked the review: %+v\n%s", r, logs)
 		}
 	}
-	if !strings.Contains(blocked, "unpublished work") {
-		t.Errorf("the review should refuse to reset a worktree with unpublished work, got %q\n%s", blocked, logs)
+	// One review from the first tick, one from the second: the stray commit did not
+	// stop the second review from happening.
+	if len(h.gh.Reviews[63]) != 2 {
+		t.Fatalf("reviews = %d, want the second review to run after keeping the work: %v",
+			len(h.gh.Reviews[63]), h.gh.Calls)
+	}
+
+	// The work is a patch in the state dir, and the comment says where.
+	patches, err := filepath.Glob(filepath.Join(filepath.Dir(h.agent.Workroot), "state", "demo", "review-*.patch"))
+	if err != nil || len(patches) != 1 {
+		t.Fatalf("patches = %v, %v; want the unpublished commit kept", patches, err)
+	}
+	raw, err := os.ReadFile(patches[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "fix.txt") {
+		t.Errorf("the patch does not contain the unpublished change:\n%s", raw)
+	}
+	if !strings.Contains(strings.Join(h.gh.Comments[63], "\n"), filepath.Base(patches[0])) {
+		t.Errorf("the comment should name the patch: %v", h.gh.Comments[63])
 	}
 }

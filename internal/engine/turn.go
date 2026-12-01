@@ -102,7 +102,20 @@ func (e *Engine) findTurns(ctx context.Context) ([]turnJob, error) {
 		comments, restart, err := e.pendingComments(ctx, conv, handles)
 		if err != nil {
 			e.logf("warning: comments of %s#%d: %v", conv.Workflow, conv.Number, err)
+			// Remember it, so the status page can say "cannot read its comments"
+			// instead of showing a cheerful "waiting for an answer".
+			conv.ScanError = err.Error()
+			conv.ScanCheckedAt = e.now()
+			if serr := e.store.SaveConversation(conv); serr != nil {
+				e.logf("warning: could not record the scan failure: %v", serr)
+			}
 			continue
+		}
+		if conv.ScanError != "" {
+			conv.ScanError, conv.ScanCheckedAt = "", e.now()
+			if serr := e.store.SaveConversation(conv); serr != nil {
+				e.logf("warning: could not clear the scan failure: %v", serr)
+			}
 		}
 		if len(comments) == 0 && !restart {
 			continue

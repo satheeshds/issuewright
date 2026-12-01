@@ -151,6 +151,7 @@ func New(opt Options) (*Engine, error) {
 			Token:        tokenFor(opt.Repo),
 			GhBin:        opt.Agent.GhBin,
 			Committer:    opt.Repo.Bot,
+			KeptDir:      filepath.Join(stateDir, opt.Repo.Name),
 		}),
 		now: opt.Now,
 	}, nil
@@ -441,9 +442,15 @@ func (e *Engine) dispatch(ctx context.Context, sel workflow.Selection, issue git
 			}
 		}
 		if !e.opt.DryRun {
-			path, err := e.wts.EnsureReview(ctx, sel.Event.Number)
+			path, kept, err := e.wts.EnsureReview(ctx, sel.Event.Number)
 			if err != nil {
 				return e.blocked(res, perms, fmt.Errorf("prepare review worktree: %w", err))
+			}
+			if kept != "" {
+				e.logf("review#%d: kept work that was on no remote in %s", res.Number, kept)
+				_ = e.opt.GitHub.Comment(ctx, e.opt.Repo.Slug, sel.Event.Number, fmt.Sprintf(
+					"The review worktree held a commit that was on no remote, so I kept it rather than "+
+						"throwing it away: `%s`. The review below is of the current head.", kept))
 			}
 			workdir = path
 		} else {
@@ -454,6 +461,21 @@ func (e *Engine) dispatch(ctx context.Context, sel workflow.Selection, issue git
 	rules, err := e.rulesFor(wf.Name())
 	if err != nil {
 		return e.blocked(res, perms, err)
+	}
+
+	// Reviewing a branch that its own implement run has not finished is a race by
+	// construction: the reviewer reads one revision, the author pushes another, and
+	// the review comes back as a 422 or as stale findings. Wait for the author.
+	if wf.Name() == "review" && branch != "" &&
+		e.prof.Workflow("implement").EnabledOr(true) {
+		if conv, ok := e.store.ConversationByBranch(e.opt.Repo.Name, branch); ok &&
+			(conv.State == state.ConversationWorking || conv.State == state.ConversationAsking) {
+			res.State = StateSkipped
+			res.Detail = fmt.Sprintf("the author is mid-run on %s (turn %d); reviewing it now would review a "+
+				"moving branch", branch, conv.Turns)
+			e.logf("skipping review#%d: %s", res.Number, res.Detail)
+			return res
+		}
 	}
 
 	// The conversation is the identity of "this agent on this target". It is
@@ -824,6 +846,29 @@ func (e *Engine) dispatch(ctx context.Context, sel workflow.Selection, issue git
 	return res
 }
 
+// pushBranch pushes, and on a rejection rebases onto the remote and tries once more.
+//
+// "Someone else pushed to your branch" is normal — a human amended it, another run
+// pushed it, a propose_only revert landed — and it used to end the run with a raw
+// non-fast-forward error after the work was already done. Now it is a rebase and a
+// second attempt; only a real conflict blocks, and then it says which files.
+func (e *Engine) pushBranch(ctx context.Context, dir, branch string) error {
+	if err := e.opt.GitHub.PushBranch(ctx, dir, branch); err == nil {
+		return nil
+	} else {
+		e.logf("push of %s rejected (%v); fetching and rebasing onto origin/%s", branch, firstLine(err.Error()), branch)
+	}
+	if err := e.wts.SyncBranch(ctx, dir, branch); err != nil {
+		return fmt.Errorf("someone else pushed to %s and the rebase did not apply: %w "+
+			"(your work is preserved on the branch; resolve it by hand and remove the blocked label)", branch, err)
+	}
+	if err := e.opt.GitHub.PushBranch(ctx, dir, branch); err != nil {
+		return fmt.Errorf("push after rebase onto origin/%s: %w", branch, err)
+	}
+	e.logf("pushed %s after rebasing onto the remote", branch)
+	return nil
+}
+
 // publish commits leftovers, pushes the branch, and opens or updates the PR.
 func (e *Engine) publish(ctx context.Context, number int, branch, title, summary, brainSummary, proposedPatch string, choice config.BrainChoice, results []checks.Result) (string, error) {
 	dir := e.wts.IssuePath(number)
@@ -846,7 +891,7 @@ func (e *Engine) publish(ctx context.Context, number int, branch, title, summary
 		e.logf("committed leftover changes for #%d", number)
 	}
 
-	if err := e.opt.GitHub.PushBranch(ctx, dir, branch); err != nil {
+	if err := e.pushBranch(ctx, dir, branch); err != nil {
 		return "", fmt.Errorf("push: %w", err)
 	}
 

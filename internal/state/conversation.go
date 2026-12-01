@@ -56,6 +56,14 @@ type Conversation struct {
 	LastCommentID int   `json:"last_comment_id"`
 	Answered      []int `json:"answered,omitempty"`
 
+	// ScanError is the last failure to read this conversation's comments, and
+	// ScanCheckedAt when it was last tried. A conversation that cannot reach GitHub is
+	// otherwise invisible: the tick logs a warning and skips it, and the page shows a
+	// healthy "waiting for an answer" for hours. That is exactly what happened when
+	// the comment query was really a POST.
+	ScanError     string    `json:"scan_error,omitempty"`
+	ScanCheckedAt time.Time `json:"scan_checked_at,omitempty"`
+
 	// LastQuestion is the question this agent asked on GitHub, kept so the turn that
 	// answers it can quote it even on a brain with no session history.
 	LastQuestion string `json:"last_question,omitempty"`

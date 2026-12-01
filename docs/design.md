@@ -146,6 +146,27 @@ Three rules came out of it, and each is enforced rather than asked for:
 This is the same principle as the denylist and `never_run`: the interesting
 failures are the ones where the tool believes itself.
 
+### The branch can move under a run
+
+Two live stalls came from the same assumption: that the remote stands still while a
+run works. It does not — a human amends the bot's branch, another run pushes to it,
+or a reviewer is sent a branch its author is still pushing.
+
+- **Fetch before reuse.** A worktree is reused without asking git what happened since
+  it was cut, so the divergence was found at push time, after an hour of work. It is
+  now fetched when reused: fast-forward when only the remote moved, rebase when both
+  did, and a conflict is reported (and undone) instead of half-applied.
+- **A rejected push is a retry, not a failure.** Push, and on rejection fetch, rebase
+  and push again. Only a real conflict blocks, and then it names the files and says
+  where the work is.
+- **A review worktree records what it checked out.** Without that, "the PR moved" and
+  "someone left work here" look identical, and the guard that protects the second
+  wedges the first forever. The marker lives in the worktree's git dir, so it is not
+  part of the tree; work that really is unpublished is written out as a patch and the
+  review carries on.
+- **Do not review a branch its author is still pushing.** The reviewer reads one
+  revision and reports on another.
+
 ### pi-durable is a driver, not a foundation
 
 The conversation layer needs a session, which `pi --session-id` already gives.
