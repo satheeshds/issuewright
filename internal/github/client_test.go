@@ -124,10 +124,18 @@ func TestCLIListsCommentsAfterTheCursor(t *testing.T) {
 	}
 
 	log := readLog(t, filepath.Join(dir, "gh.log"))
-	for _, want := range []string{"repos/acme/demo/issues/12/comments", "direction=desc", "per_page=100"} {
+	// The query has to be in the URL with an explicit GET: `gh api -f` turns the
+	// request into a POST, and on this endpoint that means "create a comment".
+	for _, want := range []string{
+		"--method|GET|",
+		"repos/acme/demo/issues/12/comments?per_page=100&sort=created&direction=desc",
+	} {
 		if !strings.Contains(log, want) {
 			t.Errorf("gh call missing %q: %s", want, log)
 		}
+	}
+	if strings.Contains(log, "|-f|") {
+		t.Errorf("a GET must not be built out of -f fields (they make it a POST): %s", log)
 	}
 }
 
