@@ -37,6 +37,9 @@ type Options struct {
 	GhBin string
 	// GitBin defaults to "git".
 	GitBin string
+	// KeptDir is where work that would otherwise be destroyed is written as a patch,
+	// e.g. <state>/<repo>. Empty means "nothing is preserved" — only used by tests.
+	KeptDir string
 	// Committer is who the runner's commits are attributed to, e.g. the bot login.
 	//
 	// It is not decoration: git refuses to commit without an identity, and a fresh
@@ -283,6 +286,12 @@ func (m *Manager) EnsureIssue(ctx context.Context, number int) (path, branch str
 		return "", "", false, err
 	}
 	if _, statErr := os.Stat(path); statErr == nil {
+		// Fetch before handing the worktree over. A branch can move while a worktree
+		// sleeps — a human pushed to it, or another run did — and finding that out at
+		// push time means the whole run is wasted on a rejected push.
+		if err := m.SyncBranch(ctx, path, branch); err != nil {
+			return "", "", false, err
+		}
 		return path, branch, true, nil
 	}
 	if m.branchExists(ctx, branch) {
@@ -300,46 +309,197 @@ func (m *Manager) EnsureIssue(ctx context.Context, number int) (path, branch str
 
 // EnsureReview prepares a detached worktree at a PR head.
 //
+// It returns kept, the path of a patch holding work that was left in the worktree,
+// when that work could not be published. Destroying it silently is how a fix became
+// an unreachable object once; refusing to proceed is how a review became stuck
+// forever. So: keep it on disk, say where, and carry on.
+//
 // The fetched commit is resolved in the clone and named by sha, because FETCH_HEAD
 // is per-worktree: naming it after the clone fetched leaves the worktree unable to
 // resolve it, and git then reads the word as a path ("--detach does not take a path
-// argument"). That bug was invisible while every review worktree was deleted at the
-// end of each tick.
-func (m *Manager) EnsureReview(ctx context.Context, number int) (string, error) {
-	path := m.ReviewPath(number)
+// argument").
+func (m *Manager) EnsureReview(ctx context.Context, number int) (path, kept string, err error) {
+	path = m.ReviewPath(number)
 	if err := os.MkdirAll(m.opt.WorkRoot, 0o755); err != nil {
-		return "", err
+		return "", "", err
 	}
 	if _, err := m.git(ctx, m.opt.CloneDir, "fetch", "origin", fmt.Sprintf("pull/%d/head", number)); err != nil {
-		return "", err
+		return "", "", err
 	}
 	head, err := m.git(ctx, m.opt.CloneDir, "rev-parse", "FETCH_HEAD")
 	if err != nil {
-		return "", fmt.Errorf("pull/%d/head: %w", number, err)
+		return "", "", fmt.Errorf("pull/%d/head: %w", number, err)
 	}
 	head = strings.TrimSpace(head)
+
 	if _, statErr := os.Stat(path); statErr == nil {
-		// Rewinding to the new head is normal for a review of an older revision — but
-		// only when nothing unpublished is sitting there. A commit made in this
-		// worktree is on no remote, and checking out would leave it behind, so refuse
-		// and name it instead.
-		if cur, _ := m.HeadSHA(ctx, path); cur != "" && cur != head && !m.onAnyRemote(ctx, path, cur) {
-			return "", fmt.Errorf("review worktree %s is at %s, which is on no remote: it holds unpublished work. "+
-				"Recover it with `git -C %s show %s` and remove the worktree once you have it",
-				path, shortSHA(cur), path, shortSHA(cur))
+		kept, err = m.prepareReviewReuse(ctx, path, head)
+		if err != nil {
+			return "", "", err
 		}
-		if _, err := m.git(ctx, path, "checkout", "--detach", head); err != nil {
-			// A dirty review worktree is unpublished work from an earlier run. Do not
-			// reset it away: say what is there and stop, so a human can look.
-			return "", fmt.Errorf("review worktree %s has changes that were never published (%w); "+
-				"inspect it with `git -C %s diff` and remove it once you have the patch", path, err, path)
-		}
-		return path, nil
+		return path, kept, nil
 	}
 	if _, err := m.git(ctx, m.opt.CloneDir, "worktree", "add", "--detach", path, head); err != nil {
+		return "", "", err
+	}
+	m.recordReviewBase(ctx, path, head)
+	return path, "", nil
+}
+
+// reviewBaseFile is a marker inside the worktree's git directory (not the work tree,
+// so it is invisible to `git status`) recording the commit this worktree was last
+// checked out at.
+const reviewBaseFile = "issuewright-base"
+
+func (m *Manager) recordReviewBase(ctx context.Context, dir, sha string) {
+	gd, err := m.git(ctx, dir, "rev-parse", "--absolute-git-dir")
+	if err != nil {
+		return
+	}
+	_ = os.WriteFile(filepath.Join(strings.TrimSpace(gd), reviewBaseFile), []byte(sha+"\n"), 0o644)
+}
+
+func (m *Manager) readReviewBase(ctx context.Context, dir string) string {
+	gd, err := m.git(ctx, dir, "rev-parse", "--absolute-git-dir")
+	if err != nil {
+		return ""
+	}
+	raw, err := os.ReadFile(filepath.Join(strings.TrimSpace(gd), reviewBaseFile))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(raw))
+}
+
+// prepareReviewReuse moves an existing review worktree to head, keeping anything it
+// would otherwise lose.
+func (m *Manager) prepareReviewReuse(ctx context.Context, path, head string) (kept string, err error) {
+	cur, _ := m.HeadSHA(ctx, path)
+	if cur == head {
+		m.recordReviewBase(ctx, path, head)
+		return "", nil
+	}
+	// The commit we put there last time is not work: the PR simply moved on.
+	if base := m.readReviewBase(ctx, path); base != "" && base == cur {
+		if _, err := m.git(ctx, path, "checkout", "--detach", head); err != nil {
+			return "", fmt.Errorf("advance review worktree %s: %w", path, err)
+		}
+		m.recordReviewBase(ctx, path, head)
+		return "", nil
+	}
+	// A commit that is on a remote is a superseded revision of somebody's branch.
+	if m.onAnyRemote(ctx, path, cur) {
+		if _, err := m.git(ctx, path, "checkout", "--detach", head); err != nil {
+			return "", fmt.Errorf("advance review worktree %s: %w", path, err)
+		}
+		m.recordReviewBase(ctx, path, head)
+		return "", nil
+	}
+
+	// Neither: there is work here that nothing else has. Keep it, then reuse.
+	kept, err = m.keepWork(ctx, path, head)
+	if err != nil {
+		return "", err
+	}
+	if _, err := m.git(ctx, path, "reset", "--hard", head); err != nil {
+		return kept, fmt.Errorf("reset review worktree %s: %w", path, err)
+	}
+	m.recordReviewBase(ctx, path, head)
+	return kept, nil
+}
+
+// keepWork writes a worktree's unpushed commits and uncommitted changes to a patch in
+// KeptDir, so a human can recover them after the worktree is reused.
+func (m *Manager) keepWork(ctx context.Context, dir, head string) (string, error) {
+	if m.opt.KeptDir == "" {
+		return "", fmt.Errorf("worktree %s holds work that is on no remote, and no KeptDir is configured to keep it", dir)
+	}
+	if err := os.MkdirAll(m.opt.KeptDir, 0o755); err != nil {
+		return "", err
+	}
+	sha, _ := m.HeadSHA(ctx, dir)
+	patch, err := m.git(ctx, dir, "diff", "--no-color", "--no-ext-diff", head)
+	if err != nil {
+		return "", err
+	}
+	untracked, _ := m.git(ctx, dir, "ls-files", "--others", "--exclude-standard")
+	var b strings.Builder
+	b.WriteString("# work kept from " + dir + " (it was on no remote)\n")
+	b.WriteString("# base: " + head + "\n# head: " + sha + "\n")
+	if strings.TrimSpace(untracked) != "" {
+		b.WriteString("# untracked files still in the worktree when this was written:\n")
+		for _, f := range strings.Split(strings.TrimSpace(untracked), "\n") {
+			b.WriteString("#   " + f + "\n")
+		}
+	}
+	b.WriteString(patch)
+	path := filepath.Join(m.opt.KeptDir, fmt.Sprintf("review-%s-%s.patch", shortSHA(sha), firstEight(head)))
+	if err := os.WriteFile(path, []byte(b.String()), 0o644); err != nil {
 		return "", err
 	}
 	return path, nil
+}
+
+func firstEight(s string) string {
+	if len(s) > 8 {
+		return s[:8]
+	}
+	return s
+}
+
+// SyncBranch brings a reused issue worktree up to date with its remote branch.
+//
+// The normal case is "nothing moved". Otherwise: fast-forward when only the remote
+// moved, rebase when both sides did, and report a conflict instead of leaving the
+// agent to discover it at push time.
+func (m *Manager) SyncBranch(ctx context.Context, dir, branch string) error {
+	if _, err := m.git(ctx, dir, "fetch", "--quiet", "origin",
+		"+refs/heads/"+branch+":refs/remotes/origin/"+branch); err != nil {
+		// The branch may not exist on the origin yet (a worktree cut but never pushed).
+		return nil
+	}
+	remote := "origin/" + branch
+	counts, err := m.git(ctx, dir, "rev-list", "--left-right", "--count", "HEAD..."+remote)
+	if err != nil {
+		return nil
+	}
+	var ahead, behind int
+	fmt.Sscanf(strings.TrimSpace(counts), "%d %d", &ahead, &behind)
+	switch {
+	case behind == 0:
+		return nil // nothing to do, or only local commits
+	case ahead == 0:
+		_, err := m.git(ctx, dir, "merge", "--ff-only", "--quiet", remote)
+		return err
+	default:
+		// Both sides moved: put our work on top of theirs before the agent continues,
+		// so a conflict is found now and not after an hour of work.
+		return m.RebaseOnto(ctx, dir, remote)
+	}
+}
+
+// RebaseOntoPull fetches a pull request's head into the worktree and rebases onto it.
+// The fetch happens in the worktree because FETCH_HEAD is per-worktree.
+func (m *Manager) RebaseOntoPull(ctx context.Context, dir string, number int) error {
+	if _, err := m.git(ctx, dir, "fetch", "--quiet", "origin", fmt.Sprintf("pull/%d/head", number)); err != nil {
+		return err
+	}
+	return m.RebaseOnto(ctx, dir, "FETCH_HEAD")
+}
+
+// RebaseOnto replays the worktree's commits on top of target, undoing the rebase if it
+// conflicts. A conflict is left for a human: half-applied history is worse than a
+// blocked run that says which files disagree.
+func (m *Manager) RebaseOnto(ctx context.Context, dir, target string) error {
+	if _, err := m.git(ctx, dir, "rebase", "--quiet", target); err != nil {
+		conflicts, _ := m.git(ctx, dir, "diff", "--name-only", "--diff-filter=U")
+		_, _ = m.git(ctx, dir, "rebase", "--abort")
+		if c := strings.TrimSpace(conflicts); c != "" {
+			return fmt.Errorf("rebase onto %s conflicts in: %s", target, strings.ReplaceAll(c, "\n", ", "))
+		}
+		return fmt.Errorf("rebase onto %s: %w", target, err)
+	}
+	return nil
 }
 
 func (m *Manager) branchExists(ctx context.Context, branch string) bool {

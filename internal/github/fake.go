@@ -39,6 +39,9 @@ type Fake struct {
 
 	// FailOn makes the named operation return an error.
 	FailOn string
+	// FailOnce fails the first call matching it, then stops matching: for the races
+	// that are retried, like a push rejected because the branch moved.
+	FailOnce string
 	// ReviewRequests lists the PR numbers GitHub would report as
 	// "review-requested:<login>". Empty by default because GitHub refuses to
 	// request review from most App bots — a Fake that returned everything hid a
@@ -65,6 +68,10 @@ func (f *Fake) record(format string, args ...any) error {
 	f.Calls = append(f.Calls, line)
 	if f.FailOn != "" && strings.HasPrefix(line, f.FailOn) {
 		return fmt.Errorf("fake failure: %s", line)
+	}
+	if f.FailOnce != "" && strings.HasPrefix(line, f.FailOnce) {
+		f.FailOnce = ""
+		return fmt.Errorf("fake failure (once): %s", line)
 	}
 	return nil
 }

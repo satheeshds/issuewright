@@ -157,9 +157,14 @@ func (e *Engine) respond(ctx context.Context, job commentJob) Result {
 		if err := e.wts.EnsureClone(ctx, e.opt.Repo.Slug); err != nil {
 			return e.blocked(res, perms, err)
 		}
-		path, err := e.wts.EnsureReview(ctx, job.PR.Number)
+		path, kept, err := e.wts.EnsureReview(ctx, job.PR.Number)
 		if err != nil {
 			return e.blocked(res, perms, fmt.Errorf("prepare worktree: %w", err))
+		}
+		if kept != "" {
+			e.logf("respond#%d: kept work that was on no remote in %s", res.Number, kept)
+			_ = e.opt.GitHub.Comment(ctx, e.opt.Repo.Slug, job.PR.Number, fmt.Sprintf(
+				"The review worktree held a commit that was on no remote, so I kept it: `%s`.", kept))
 		}
 		workdir = path
 	} else {
@@ -300,7 +305,7 @@ func (e *Engine) respond(ctx context.Context, job commentJob) Result {
 		// pull request's head, so there is no local branch named after it, and the
 		// agent may well have made the commit itself. Both halves used to skip the
 		// push, silently.
-		if err := e.opt.GitHub.PushHead(ctx, workdir, job.PR.HeadRef); err != nil {
+		if err := e.pushHead(ctx, workdir, job.PR); err != nil {
 			return e.blocked(res, perms, fmt.Errorf("push: %w", err))
 		}
 		commitNote = " (pushed)"
@@ -373,6 +378,26 @@ func (e *Engine) respond(ctx context.Context, job commentJob) Result {
 	res.State = StateDone
 	res.Detail = fmt.Sprintf("%d repl%s%s", len(posted), plural(len(posted)), commitNote)
 	return res
+}
+
+// pushHead pushes the review worktree's HEAD to the pull request's branch, and on a
+// rejection rebases onto the current head and tries once more. The worktree is
+// detached, so the rebase has to be onto the pull request's tip, fetched here.
+func (e *Engine) pushHead(ctx context.Context, dir string, pr github.PR) error {
+	if err := e.opt.GitHub.PushHead(ctx, dir, pr.HeadRef); err == nil {
+		return nil
+	} else {
+		e.logf("push of HEAD to %s rejected (%v); fetching the head and rebasing", pr.HeadRef, firstLine(err.Error()))
+	}
+	if err := e.wts.RebaseOntoPull(ctx, dir, pr.Number); err != nil {
+		return fmt.Errorf("the head moved and the rebase did not apply: %w "+
+			"(your work is preserved in %s; resolve it by hand)", err, dir)
+	}
+	if err := e.opt.GitHub.PushHead(ctx, dir, pr.HeadRef); err != nil {
+		return fmt.Errorf("push after rebase: %w", err)
+	}
+	e.logf("pushed HEAD to %s after rebasing onto the pull request's tip", pr.HeadRef)
+	return nil
 }
 
 // shortSHA is the seven characters humans quote.

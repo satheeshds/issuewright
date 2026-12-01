@@ -242,6 +242,9 @@ only switch, and the page tells you which one:
 | `next: a job is running` | nothing — systemd reports no next elapse while a oneshot runs |
 | `next: not scheduled` | the timer is inactive: `systemctl enable --now 'issuewright@<repo>.timer'` |
 | a review blocked on `422` | it is gone: reviews are pinned to the commit they read, an empty one is refused, and a rejected inline list is re-posted as a body |
+| `push … non-fast-forward` | someone pushed to the branch; the runner now fetches, rebases and retries once. A conflict blocks and names the files |
+| `review worktree … holds unpublished work` | that message is gone: the work is kept as `state/<repo>/review-<sha>.patch` and the review proceeds |
+| `cannot read its comments: …` on the page | the conversation cannot reach GitHub; the reason is on the row |
 | failed review | add `review:go` back |
 | blocked respond | nothing — the cursor only advances on a successful reply, so it retries itself |
 

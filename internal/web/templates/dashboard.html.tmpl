@@ -100,6 +100,7 @@
     {{if .Turns}}<span class="tag">turn {{.Turns}}</span>{{end}}
     <a href="{{.Link}}">answer on GitHub</a>
     {{if .LabelName}}<div><span class="label"><b>{{.LabelName}}</b> — {{.LabelDo}}</span></div>{{end}}
+    {{if .Warn}}<div class="detail">cannot read its comments: {{.Warn}}</div>{{end}}
     {{if .Detail}}<div class="detail">{{.Detail}}</div>{{end}}
   </div>
   {{end}}
@@ -116,6 +117,7 @@
     <a href="{{.Link}}">open on GitHub</a>
     {{if .LogName}}<a href="{{$.LinkPrefix}}api/log/{{.LogName}}?repo={{$repo.Name}}&raw=1">run log</a>{{end}}
     {{if .LabelName}}<div><span class="label"><b>{{.LabelName}}</b> — {{.LabelDo}}</span></div>{{end}}
+    {{if .Warn}}<div class="detail">cannot read its comments: {{.Warn}}</div>{{end}}
     {{if .Detail}}<div class="detail">{{.Detail}}</div>{{end}}
     {{if .Tail}}<ul class="tail">{{range .Tail}}<li><code>{{.}}</code></li>{{end}}</ul>{{end}}
   </div>

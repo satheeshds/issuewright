@@ -168,6 +168,9 @@ type JobView struct {
 	// agent may have taken ten turns on one issue.
 	Turns   int     `json:"turns,omitempty"`
 	CostUSD float64 `json:"cost_usd,omitempty"`
+	// Warn is something wrong that the job itself cannot show, like a conversation
+	// that cannot read its comments.
+	Warn string `json:"warn,omitempty"`
 }
 
 // RepoView is one repo's slice of the page.
@@ -257,6 +260,7 @@ func (s *Server) build(ctx context.Context) Dashboard {
 				job := s.jobView(ctx, repo, c)
 				if conv, ok := convs[fmt.Sprintf("%s#%d", c.Workflow, c.Number)]; ok {
 					job.Turns, job.CostUSD = conv.Turns, conv.CostUSD
+					job.Warn = conv.ScanError
 				}
 				switch c.State {
 				case "running":
