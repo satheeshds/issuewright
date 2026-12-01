@@ -1902,3 +1902,91 @@ func TestIdenticalBlockIsNotCommentedTwice(t *testing.T) {
 		t.Errorf("the identical failure was commented again: %d → %d\n%v", first, got, h.gh.Comments[12])
 	}
 }
+
+// The page showed three runs "running" at once, which the per-repo lock makes
+// impossible: two of them were claims left behind by processes that had been killed.
+// Their in-progress labels then suppressed them for ever.
+func TestAnInterruptedRunIsSettledAtTheNextTick(t *testing.T) {
+	h := newHarness(t)
+	h.addIssue(12, "Add metrics", "instrument the API", "agent:in-progress")
+	drv := &stubDriver{file: prompts.SummaryFile, content: "## What changed\n- x\n"}
+	e, logs := h.engine(t, drv)
+	// A run that started and never came back.
+	if err := e.store.SaveClaim(state.Claim{
+		Repo: h.repo.Name, Workflow: "implement", Number: 12, Kind: "issue_assigned",
+		Branch: "agent/issue-12", Attempt: 1, State: StateRunning, Started: time.Now().Add(-40 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	results, err := e.Tick(context.Background())
+	if err != nil {
+		t.Fatalf("Tick: %v\n%s", err, logs)
+	}
+	for _, r := range results {
+		if r.State == StateRunning {
+			t.Errorf("a dead run was still reported as running: %+v", r)
+		}
+	}
+	claim, ok, _ := e.store.LoadClaim(h.repo.Name, "implement", 12)
+	if !ok || claim.State != StateBlocked {
+		t.Fatalf("claim = %+v, want it settled as blocked", claim)
+	}
+	if !strings.Contains(claim.Detail, "interrupted") {
+		t.Errorf("the claim should say what happened: %q", claim.Detail)
+	}
+	if !hasLabel(h.gh.Labels[12], "agent:blocked") {
+		t.Errorf("labels = %v, want agent:blocked so a human can retry", h.gh.Labels[12])
+	}
+	// The in-progress label has to be gone, or suppression skips this target for ever.
+	if hasLabel(h.gh.Labels[12], "agent:in-progress") {
+		t.Errorf("agent:in-progress was left behind: %v", h.gh.Labels[12])
+	}
+	if len(h.gh.Comments[12]) != 1 || !strings.Contains(h.gh.Comments[12][0], "interrupted") {
+		t.Errorf("comments = %v, want one that explains the interruption", h.gh.Comments[12])
+	}
+
+	// And once settled it stays quiet.
+	if _, err := e.Tick(context.Background()); err != nil {
+		t.Fatalf("second Tick: %v", err)
+	}
+	if got := len(h.gh.Comments[12]); got != 1 {
+		t.Errorf("the interruption was commented again: %d", got)
+	}
+}
+
+// A run interrupted while waiting for an answer is not a failure: the question is
+// still unanswered, so the claim keeps saying so instead of becoming blocked.
+func TestAnInterruptedWaitingRunKeepsWaiting(t *testing.T) {
+	h := newHarness(t)
+	h.addIssue(12, "Add metrics", "instrument the API", "agent:question")
+	drv := &stubDriver{file: prompts.SummaryFile, content: "## What changed\n- x\n"}
+	e, logs := h.engine(t, drv)
+	if err := e.store.SaveConversation(state.Conversation{
+		Repo: h.repo.Name, Workflow: "implement", Number: 12,
+		SessionID: state.SessionIDFor(h.repo.Name, "implement", 12, 0),
+		State:     state.ConversationAsking, Turns: 2, LastQuestion: "postgres or sqlite?",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.store.SaveClaim(state.Claim{
+		Repo: h.repo.Name, Workflow: "implement", Number: 12, State: StateRunning,
+		Started: time.Now().Add(-10 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := e.Tick(context.Background()); err != nil {
+		t.Fatalf("Tick: %v\n%s", err, logs)
+	}
+	claim, _, _ := e.store.LoadClaim(h.repo.Name, "implement", 12)
+	if claim.State != StateAsking {
+		t.Errorf("claim state = %q, want asking", claim.State)
+	}
+	if !strings.Contains(claim.Detail, "postgres or sqlite") {
+		t.Errorf("the claim should quote the open question: %q", claim.Detail)
+	}
+	if hasLabel(h.gh.Labels[12], "agent:blocked") {
+		t.Errorf("waiting for an answer is not blocked: %v", h.gh.Labels[12])
+	}
+}

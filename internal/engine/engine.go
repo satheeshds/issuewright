@@ -292,6 +292,10 @@ func (e *Engine) Tick(ctx context.Context) ([]Result, error) {
 	}
 	defer lock.Release()
 
+	// Anything still marked "running" cannot be: a run happens inside a tick, and this
+	// tick holds the repo's lock. Such a claim belongs to a process that is gone.
+	e.reapInterruptedClaims(ctx)
+
 	if err := e.wts.EnsureClone(ctx, e.opt.Repo.Slug); err != nil {
 		return nil, err
 	}
@@ -342,6 +346,59 @@ func (e *Engine) Tick(ctx context.Context) ([]Result, error) {
 	e.archiveClosedConversations(ctx, issues, prs)
 	e.cleanupMerged(ctx)
 	return results, nil
+}
+
+// reapInterruptedClaims settles claims that cannot possibly be running.
+//
+// The per-repo lock is the proof: a run happens inside a tick, and a tick holds the
+// lock. So a claim that still says "running" while we hold it belongs to a process
+// that is gone — killed by a restart, a deploy, or the OOM killer. Left alone, the
+// claim keeps the target's in-progress label, and suppression then skips that target
+// for ever: the page shows "running" for hours and nothing ever retries.
+//
+// The conversation decides what it becomes. If it was waiting for an answer, the
+// question is still unanswered and the claim says so; otherwise the run is blocked,
+// with a comment that says what happened and how to retry.
+func (e *Engine) reapInterruptedClaims(ctx context.Context) {
+	if e.opt.DryRun {
+		return
+	}
+	claims, err := e.store.Claims(e.opt.Repo.Name)
+	if err != nil {
+		e.logf("warning: could not read claims: %v", err)
+		return
+	}
+	for _, c := range claims {
+		if c.State != StateRunning {
+			continue
+		}
+		if conv, ok, _ := e.store.LoadConversation(e.opt.Repo.Name, c.Workflow, c.Number); ok &&
+			conv.State == state.ConversationAsking {
+			c.State = StateAsking
+			c.Detail = "waiting for an answer: " + firstLine(conv.LastQuestion)
+			if err := e.store.SaveClaim(c); err != nil {
+				e.logf("warning: could not save the claim: %v", err)
+			}
+			e.logf("%s#%d: the run was interrupted while waiting for an answer; still waiting", c.Workflow, c.Number)
+			continue
+		}
+		c.State = StateBlocked
+		c.Detail = "the run was interrupted before it finished: the process that owned it is gone (a restart or a kill). " +
+			"The branch keeps whatever it had"
+		if err := e.store.SaveClaim(c); err != nil {
+			e.logf("warning: could not save the claim: %v", err)
+		}
+		e.logf("%s#%d: the run was interrupted; marked blocked so it can be retried", c.Workflow, c.Number)
+		e.blockedLabels(ctx, c.Workflow, c.Number)
+		label := e.prof.Issue.BlockedLabel
+		if c.Workflow == "review" {
+			label = e.prof.Issue.ReviewLabel
+		}
+		_ = e.opt.GitHub.Comment(ctx, e.opt.Repo.Slug, c.Number, fmt.Sprintf(
+			"⚠️ **%s** was interrupted before it finished: the process running it is gone (a restart or a kill). "+
+				"Nothing is lost — the branch keeps whatever it had. Add `%s` to try again.",
+			e.opt.Repo.Bot, label))
+	}
 }
 
 // suppressed skips work that is already in flight, finished, or blocked by a
@@ -1718,6 +1775,7 @@ func (e *Engine) runOne(ctx context.Context, number int, name string, _ workflow
 	}
 	defer lock.Release()
 
+	e.reapInterruptedClaims(ctx)
 	if err := e.wts.EnsureClone(ctx, e.opt.Repo.Slug); err != nil {
 		return Result{}, err
 	}
