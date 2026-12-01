@@ -351,15 +351,16 @@ func (e *Engine) suppressed(sel workflow.Selection) (Result, bool) {
 		Workflow: sel.Workflow.Name(), Number: sel.Event.Number}
 
 	labels := sel.Event.Labels
-	if hasLabel(labels, e.prof.Issue.InProgressLabel) {
+	life := e.lifecycleLabels(sel.Workflow.Name(), labels)
+	if hasLabel(labels, life.inProgress) {
 		base.State, base.Detail = StateSkipped, "already in progress"
 		return base, true
 	}
-	if hasLabel(labels, e.prof.Issue.BlockedLabel) {
-		base.State, base.Detail = StateSkipped, "blocked; re-assign to retry"
+	if hasLabel(labels, life.blocked) && !life.retryRequested {
+		base.State, base.Detail = StateSkipped, "blocked; "+life.retry
 		return base, true
 	}
-	if hasLabel(labels, e.prof.Issue.DoneLabel) {
+	if hasLabel(labels, life.done) && !life.retryRequested {
 		base.State, base.Detail = StateSkipped, "already done"
 		return base, true
 	}
@@ -398,6 +399,45 @@ func (e *Engine) suppressed(sel workflow.Selection) (Result, bool) {
 		}
 	}
 	return Result{}, false
+}
+
+// lifecycle is the label set that means "this job is in flight / finished" for one
+// workflow, and how a human asks for another attempt.
+//
+// It exists because suppression used to look only at the issue labels. A blocked
+// review carries review:blocked, which nothing checked, so every tick re-dispatched
+// it, the worktree preparation failed again, and the same "could not finish this"
+// comment was posted again — seventy-seven times on one pull request before anyone
+// noticed.
+type lifecycle struct {
+	inProgress, blocked, done string
+	// retryRequested is set when the event itself is the human asking again, which for
+	// a review is re-adding the trigger label.
+	retryRequested bool
+	retry          string
+}
+
+func (e *Engine) lifecycleLabels(workflowName string, labels []string) lifecycle {
+	if workflowName == "review" {
+		return lifecycle{
+			inProgress: e.prof.Issue.ReviewInProgressLabel,
+			blocked:    e.prof.Issue.ReviewBlockedLabel,
+			// No "done": a reviewed pull request is not a finished one. The
+			// reviewed:<sha> guard is what stops a second review of the same revision,
+			// and a new push must be reviewable without removing a label.
+			// "Add review:go back" is the documented retry. The label is consumed when
+			// the review is claimed, so its presence means a human asked and has not
+			// been served yet — whatever event discovered the pull request.
+			retryRequested: hasLabel(labels, e.prof.Issue.ReviewLabel),
+			retry:          "add " + e.prof.Issue.ReviewLabel + " to review again",
+		}
+	}
+	return lifecycle{
+		inProgress: e.prof.Issue.InProgressLabel,
+		blocked:    e.prof.Issue.BlockedLabel,
+		done:       e.prof.Issue.DoneLabel,
+		retry:      "re-assign to retry",
+	}
 }
 
 // dispatch runs one workflow for one event.
@@ -599,6 +639,11 @@ func (e *Engine) dispatch(ctx context.Context, sel workflow.Selection, issue git
 	attempt := e.store.NextAttempt(e.opt.Repo.Name, wf.Name(), sel.Event.Number)
 	claim := state.Claim{Repo: e.opt.Repo.Name, Workflow: wf.Name(), Number: sel.Event.Number,
 		Kind: string(sel.Event.Kind), Branch: branch, Attempt: attempt, Started: e.now(), State: StateRunning}
+	// Keep the previous failure's text: if this run fails the same way, the block is a
+	// repetition and must not be commented again.
+	if prev, ok, _ := e.store.LoadClaim(e.opt.Repo.Name, wf.Name(), sel.Event.Number); ok {
+		claim.Detail = prev.Detail
+	}
 	if err := e.store.SaveClaim(claim); err != nil {
 		e.logf("warning: could not save claim: %v", err)
 	}
@@ -1286,6 +1331,9 @@ func (e *Engine) finishLabels(ctx context.Context, workflowName string, number i
 // blockedLabels records a failure without leaving the in-progress label behind.
 func (e *Engine) blockedLabels(ctx context.Context, workflowName string, number int) {
 	if workflowName == "review" {
+		// Consume the trigger as well. Leaving review:go on a blocked pull request is
+		// what let the same failure re-fire on every tick.
+		_ = e.opt.GitHub.RemoveLabel(ctx, e.opt.Repo.Slug, number, e.prof.Issue.ReviewLabel)
 		_ = e.opt.GitHub.RemoveLabel(ctx, e.opt.Repo.Slug, number, e.prof.Issue.ReviewInProgressLabel)
 		_ = e.opt.GitHub.EnsureLabel(ctx, e.opt.Repo.Slug, e.prof.Issue.ReviewBlockedLabel)
 		_ = e.opt.GitHub.AddLabel(ctx, e.opt.Repo.Slug, number, e.prof.Issue.ReviewBlockedLabel)
@@ -1322,7 +1370,15 @@ func (e *Engine) blockedWithDetail(res Result, perms workflow.Perms, detail stri
 	res.State, res.Detail = StateBlocked, firstLines(detail, 12)
 	e.logf("blocked %s#%d: %s", res.Workflow, res.Number, res.Detail)
 
-	if !e.opt.DryRun && perms.Comment {
+	// The same failure twice in a row is not news: it is a loop. The comment says what
+	// went wrong and what unblocks it, and saying it again every tick buries the
+	// conversation it is supposed to serve.
+	prev, hadPrev, _ := e.store.LoadClaim(e.opt.Repo.Name, res.Workflow, res.Number)
+	repeated := hadPrev && res.Detail != "" && prev.Detail == res.Detail
+	if repeated {
+		e.logf("%s#%d: same failure as last time; not commenting again", res.Workflow, res.Number)
+	}
+	if !e.opt.DryRun && perms.Comment && !repeated {
 		body := fmt.Sprintf("⚠️ **%s** could not finish this.\n\n```\n%s\n```\n\nRe-assign me (or remove `%s`) to try again.",
 			e.opt.Repo.Bot, res.Detail, e.prof.Issue.BlockedLabel)
 		_ = e.opt.GitHub.Comment(context.Background(), e.opt.Repo.Slug, res.Number, body)

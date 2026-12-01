@@ -1820,3 +1820,85 @@ func TestReviewWaitsForTheAuthorToFinish(t *testing.T) {
 		t.Errorf("results = %+v, want a skip that names the author\n%s", results, logs)
 	}
 }
+
+// The 77 comments on daily-fish#60: a blocked review was re-dispatched every tick,
+// failed in the same place, and posted the same "could not finish this" again. The
+// pull request kept being discovered because the bot was still a requested reviewer.
+func TestBlockedReviewDoesNotRepeatEveryTick(t *testing.T) {
+	h := newHarness(t)
+	h.gh.PRs = []github.PR{{
+		Number: 60, Title: "work", HeadRef: "agent/issue-51", BaseRef: "main",
+		HeadRefOID: "sha60", Labels: []string{"review:go"},
+	}}
+	h.gh.ReviewRequests = []int{60} // keeps the pull request discovered every tick
+	drv := &stubDriver{file: prompts.ReviewFile, content: "## Summary\nfine\n"}
+	e, logs := h.engine(t, drv)
+	tick := h.ticker(t, e, logs)
+
+	tick()
+	if got := len(h.gh.Comments[60]); got != 1 {
+		t.Fatalf("comments = %d, want one block comment\n%s", got, logs)
+	}
+	for i := 0; i < 5; i++ {
+		tick()
+	}
+	if got := len(h.gh.Comments[60]); got != 1 {
+		t.Errorf("the block comment was repeated: %d comments\n%v", got, h.gh.Comments[60])
+	}
+	if !hasLabel(h.gh.Labels[60], "review:blocked") {
+		t.Errorf("the pull request should carry review:blocked: %v", h.gh.Labels[60])
+	}
+
+	// A human asking again is a request, not a duplicate: re-adding review:go retries,
+	// and that retry gets one answer — "still failing the same way" — not silence.
+	h.gh.Labels[60] = append(h.gh.Labels[60], "review:go")
+	h.syncLabels()
+	before := len(h.gh.Calls)
+	tick()
+	if got := len(h.gh.Comments[60]); got != 2 {
+		t.Errorf("a requested retry should answer once: %d comments", got)
+	}
+	var retried bool
+	for _, c := range h.gh.Calls[before:] {
+		if strings.HasPrefix(c, "remove-label 60 review:go") {
+			retried = true
+		}
+	}
+	if !retried {
+		t.Errorf("re-adding review:go did not retry the review: %v", h.gh.Calls[before:])
+	}
+	// And the loop stays closed: nobody asked again, so nothing more is said.
+	for i := 0; i < 3; i++ {
+		tick()
+	}
+	if got := len(h.gh.Comments[60]); got != 2 {
+		t.Errorf("the loop reopened after a requested retry: %d comments", got)
+	}
+}
+
+// The same failure twice must not post the same comment twice, for issues either.
+func TestIdenticalBlockIsNotCommentedTwice(t *testing.T) {
+	h := newHarness(t)
+	h.addIssue(12, "Add metrics", "instrument the API")
+	drv := &stubDriver{file: prompts.SummaryFile, content: "## What changed\n- x\n", fail: true}
+	e, logs := h.engine(t, drv)
+	ctx := context.Background()
+
+	if _, err := e.Tick(ctx); err != nil {
+		t.Fatalf("first Tick: %v\n%s", err, logs)
+	}
+	first := len(h.gh.Comments[12])
+	if first == 0 {
+		t.Fatalf("the failure was not reported at all\n%s", logs)
+	}
+	// Force another attempt at the same failure (a human removed the blocked label).
+	h.gh.Labels[12] = nil
+	h.gh.Issues[0].Labels = nil
+	e.SetForce(true)
+	if _, err := e.Tick(ctx); err != nil {
+		t.Fatalf("second Tick: %v", err)
+	}
+	if got := len(h.gh.Comments[12]); got != first {
+		t.Errorf("the identical failure was commented again: %d → %d\n%v", first, got, h.gh.Comments[12])
+	}
+}
