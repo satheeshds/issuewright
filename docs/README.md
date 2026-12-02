@@ -240,6 +240,9 @@ only switch, and the page tells you which one:
 | blocked issue | remove `agent:blocked` (the next tick retries) |
 | waiting for an answer | answer the question in a comment (or remove `agent:question`, which also continues it) |
 | `next: a job is running` | nothing — systemd reports no next elapse while a oneshot runs |
+| a check that fails on `main` too | it is reported as `fails on the base branch too` and does not block; the answer is cached per base commit |
+| `GitHub rejected the runner's credential` | retried for three ticks without touching the labels, then blocked with that message — check `GH_TOKEN` or the token timer |
+| the agent is told `origin/main` conflicts | the base was merged before the run and the conflict is the agent's to resolve; it is never left half-merged |
 | a job `running` for longer than `max_run_minutes`, or several at once | it was killed by a restart; the next tick settles the claim, marks it blocked and says so (only one run per repo is possible — a tick holds the lock) |
 | `next: not scheduled` | the timer is inactive: `systemctl enable --now 'issuewright@<repo>.timer'` |
 | a review stuck in a comment loop | fixed: suppression checks the review's own labels, `review:go` is consumed by the block, and an identical failure is not commented twice |

@@ -478,6 +478,67 @@ func (m *Manager) SyncBranch(ctx context.Context, dir, branch string) error {
 	}
 }
 
+// MergeBase brings the base branch into a worktree, the way a human would before
+// finishing a long-lived branch.
+//
+// The alternative — never merging — is what let two issues keep failing a check that
+// had already been fixed on the base branch. A clean merge is done here; a conflict is
+// undone and reported, because resolving it is the agent's job, not the runner's.
+func (m *Manager) MergeBase(ctx context.Context, dir string) (merged bool, conflicts []string, err error) {
+	base := "origin/" + m.opt.BaseBranch
+	if _, err := m.git(ctx, dir, "fetch", "--quiet", "origin", m.opt.BaseBranch); err != nil {
+		return false, nil, fmt.Errorf("fetch %s: %w", m.opt.BaseBranch, err)
+	}
+	behind, err := m.git(ctx, dir, "rev-list", "--count", "HEAD.."+base)
+	if err != nil {
+		return false, nil, err
+	}
+	if strings.TrimSpace(behind) == "0" {
+		return false, nil, nil
+	}
+	if _, err := m.git(ctx, dir, "merge", "--no-edit", "--quiet", base); err != nil {
+		out, _ := m.git(ctx, dir, "diff", "--name-only", "--diff-filter=U")
+		for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+			if line = strings.TrimSpace(line); line != "" {
+				conflicts = append(conflicts, line)
+			}
+		}
+		_, _ = m.git(ctx, dir, "merge", "--abort")
+		return false, conflicts, nil
+	}
+	return true, nil, nil
+}
+
+// BasePath is a standing worktree at the base branch, used to find out whether a
+// failing check is failing because of this change or because the base is broken.
+func (m *Manager) BasePath() string {
+	return filepath.Join(m.opt.WorkRoot, "base")
+}
+
+// EnsureBase prepares the standing base worktree at origin/<base> and returns its path.
+func (m *Manager) EnsureBase(ctx context.Context) (string, error) {
+	path := m.BasePath()
+	ref := "origin/" + m.opt.BaseBranch
+	if _, err := m.git(ctx, m.opt.CloneDir, "fetch", "--quiet", "origin", m.opt.BaseBranch); err != nil {
+		return "", err
+	}
+	sha, err := m.git(ctx, m.opt.CloneDir, "rev-parse", ref)
+	if err != nil {
+		return "", err
+	}
+	sha = strings.TrimSpace(sha)
+	if _, statErr := os.Stat(path); statErr != nil {
+		if _, err := m.git(ctx, m.opt.CloneDir, "worktree", "add", "--detach", path, sha); err != nil {
+			return "", err
+		}
+		return path, nil
+	}
+	if _, err := m.git(ctx, path, "checkout", "--detach", "--quiet", sha); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
 // RebaseOntoPull fetches a pull request's head into the worktree and rebases onto it.
 // The fetch happens in the worktree because FETCH_HEAD is per-worktree.
 func (m *Manager) RebaseOntoPull(ctx context.Context, dir string, number int) error {

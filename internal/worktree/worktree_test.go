@@ -827,3 +827,89 @@ func TestEnsureReviewAdvancesPastItsOwnRecordedBase(t *testing.T) {
 		t.Errorf("worktree is at %s, want the new head %s (was %s)", now[:7], head[:7], at[:7])
 	}
 }
+
+// Two live issues kept failing a check that had already been fixed on main, because a
+// long-lived branch never merges the base.
+func TestMergeBaseBringsInMain(t *testing.T) {
+	m, bare := newManager(t)
+	ctx := context.Background()
+	if err := m.EnsureClone(ctx, "acme/demo"); err != nil {
+		t.Fatal(err)
+	}
+	dir, branch, _, err := m.EnsureIssue(ctx, 90)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "ours.txt"), []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runIn(t, dir, "add", "-A")
+	runIn(t, dir, "commit", "-qm", "feat: ours")
+	runIn(t, dir, "push", "-q", "origin", branch)
+
+	// main moves: a fix lands on the base.
+	other := filepath.Join(t.TempDir(), "base")
+	runIn(t, filepath.Dir(other), "clone", "-q", bare, other)
+	if err := os.WriteFile(filepath.Join(other, "fix.txt"), []byte("fixed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runIn(t, other, "add", "-A")
+	runIn(t, other, "commit", "-qm", "fix: on main")
+	runIn(t, other, "push", "-q", "origin", "main")
+
+	merged, conflicts, err := m.MergeBase(ctx, dir)
+	if err != nil {
+		t.Fatalf("MergeBase: %v", err)
+	}
+	if !merged || len(conflicts) != 0 {
+		t.Fatalf("merged=%v conflicts=%v, want a clean merge", merged, conflicts)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "fix.txt")); err != nil {
+		t.Errorf("main's fix is not in the branch: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "ours.txt")); err != nil {
+		t.Errorf("our work was lost: %v", err)
+	}
+}
+
+func TestMergeBaseReportsConflictsAndUndoesTheMerge(t *testing.T) {
+	m, bare := newManager(t)
+	ctx := context.Background()
+	if err := m.EnsureClone(ctx, "acme/demo"); err != nil {
+		t.Fatal(err)
+	}
+	dir, branch, _, err := m.EnsureIssue(ctx, 91)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("ours\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runIn(t, dir, "add", "-A")
+	runIn(t, dir, "commit", "-qm", "ours")
+	runIn(t, dir, "push", "-q", "origin", branch)
+
+	other := filepath.Join(t.TempDir(), "base")
+	runIn(t, filepath.Dir(other), "clone", "-q", bare, other)
+	if err := os.WriteFile(filepath.Join(other, "README.md"), []byte("theirs\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runIn(t, other, "add", "-A")
+	runIn(t, other, "commit", "-qm", "theirs")
+	runIn(t, other, "push", "-q", "origin", "main")
+
+	merged, conflicts, err := m.MergeBase(ctx, dir)
+	if err != nil {
+		t.Fatalf("MergeBase: %v", err)
+	}
+	if merged || len(conflicts) != 1 || conflicts[0] != "README.md" {
+		t.Fatalf("merged=%v conflicts=%v, want the conflict reported", merged, conflicts)
+	}
+	// The merge is undone: the agent resolves conflicts, not the runner.
+	if out := gitOutput(t, dir, "status", "--porcelain"); strings.Contains(out, "UU") || strings.Contains(out, "AA") {
+		t.Errorf("a conflicted merge was left behind: %q", out)
+	}
+	if got := gitOutput(t, dir, "log", "--oneline", "-1"); !strings.Contains(got, "ours") {
+		t.Errorf("history moved: %s", got)
+	}
+}

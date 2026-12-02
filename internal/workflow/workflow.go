@@ -107,6 +107,9 @@ type Job struct {
 	// Conversation is the runner's handle for the target's history, empty when the
 	// brain cannot keep one.
 	Conversation string
+	// BaseNote tells the agent what happened when the base branch was merged in: it was
+	// merged, there was nothing to merge, or it conflicts and must be resolved first.
+	BaseNote string
 	// LastReview is the review this conversation produced for an earlier revision
 	// of the pull request (review conversations only).
 	LastReview string

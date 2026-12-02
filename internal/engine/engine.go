@@ -4,6 +4,7 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -35,6 +36,9 @@ const (
 	// failure: the branch, the draft pull request and the session are all kept,
 	// and the next human comment continues the same agent.
 	StateAsking = "asking"
+	// StateRetrying is a run that failed for a reason that is not the job's fault — a
+	// rejected credential — and will be tried again without a human.
+	StateRetrying = "retrying"
 )
 
 // Options configure an Engine.
@@ -555,6 +559,26 @@ func (e *Engine) dispatch(ctx context.Context, sel workflow.Selection, issue git
 		}
 	}
 
+	// Bring the base branch in before the agent looks at the tree. A long-lived branch
+	// silently rots against main, and then fails checks that main has already fixed.
+	baseNote := ""
+	if wf.Name() == "implement" && !e.opt.DryRun {
+		merged, conflicts, mErr := e.wts.MergeBase(ctx, workdir)
+		switch {
+		case mErr != nil:
+			e.logf("warning: could not merge %s: %v", e.prof.BaseBranch, mErr)
+		case len(conflicts) > 0:
+			baseNote = fmt.Sprintf("`%s` has moved and merging it conflicts in: %s. Resolve that first, or your "+
+				"checks will be run against a tree that cannot build.", e.prof.BaseBranch, strings.Join(conflicts, ", "))
+			e.logf("%s#%d: merging %s conflicts in %s; telling the agent", wf.Name(), res.Number,
+				e.prof.BaseBranch, strings.Join(conflicts, ", "))
+		case merged:
+			baseNote = "`" + e.prof.BaseBranch + "` was merged into this branch before you started, so you are on a " +
+				"current tree."
+			e.logf("%s#%d: merged %s into the branch", wf.Name(), res.Number, e.prof.BaseBranch)
+		}
+	}
+
 	rules, err := e.rulesFor(wf.Name())
 	if err != nil {
 		return e.blocked(res, perms, err)
@@ -615,6 +639,7 @@ func (e *Engine) dispatch(ctx context.Context, sel workflow.Selection, issue git
 		Comments:     turnComments(pending),
 		LastQuestion: conv.LastQuestion,
 		LastReview:   conv.LastReview,
+		BaseNote:     baseNote,
 	}
 
 	// A review is per revision: the same head commit must not be reviewed on every
@@ -688,12 +713,13 @@ func (e *Engine) dispatch(ctx context.Context, sel workflow.Selection, issue git
 			return e.blocked(res, perms, err)
 		}
 	}
-	if perms.Comment && turn == 1 && len(pending) == 0 {
+	attempt := e.store.NextAttempt(e.opt.Repo.Name, wf.Name(), sel.Event.Number)
+	// Announce only the first attempt: a retry that says "picked this up" again is how a
+	// transient failure turns into noise.
+	if perms.Comment && turn == 1 && len(pending) == 0 && attempt == 1 {
 		_ = e.opt.GitHub.Comment(ctx, e.opt.Repo.Slug, sel.Event.Number, fmt.Sprintf(
 			"🤖 **%s** picked this up on `%s`.\n\nI'll report back here; the details go to the run log.", e.opt.Repo.Bot, branch))
 	}
-
-	attempt := e.store.NextAttempt(e.opt.Repo.Name, wf.Name(), sel.Event.Number)
 	claim := state.Claim{Repo: e.opt.Repo.Name, Workflow: wf.Name(), Number: sel.Event.Number,
 		Kind: string(sel.Event.Kind), Branch: branch, Attempt: attempt, Started: e.now(), State: StateRunning}
 	// Keep the previous failure's text: if this run fails the same way, the block is a
@@ -821,6 +847,7 @@ func (e *Engine) dispatch(ctx context.Context, sel workflow.Selection, issue git
 	if perms.Checks && len(changed) > 0 {
 		runner := checks.New(checks.Options{Dir: workdir, Log: runLog})
 		checkResults = runner.RunAll(ctx, selected)
+		checkResults = e.markPreexisting(ctx, selected, checkResults, runLog)
 	}
 
 	// Denylisted paths are checked *after* the generators ran: a file the profile
@@ -1427,6 +1454,38 @@ func (e *Engine) blockedWithDetail(res Result, perms workflow.Perms, detail stri
 	res.State, res.Detail = StateBlocked, firstLines(detail, 12)
 	e.logf("blocked %s#%d: %s", res.Workflow, res.Number, res.Detail)
 
+	// A credential the runner cannot use is not the job's fault, and blocking on it
+	// leaves the job stopped until a human notices: one review sat on "Bad credentials"
+	// for ten hours while the same token was writing successfully again. Retry it a few
+	// times first, quietly, without consuming the trigger.
+	if isCredentialFailure(res.Detail) {
+		attempt := e.store.NextAttempt(e.opt.Repo.Name, res.Workflow, res.Number)
+		if attempt <= credentialRetries {
+			claim := state.Claim{Repo: e.opt.Repo.Name, Workflow: res.Workflow, Number: res.Number,
+				Kind: res.Kind, State: StateRetrying, Attempt: attempt, Started: e.now(),
+				Detail: fmt.Sprintf("GitHub rejected the runner's credential; retrying (attempt %d of %d)", attempt, credentialRetries)}
+			if prev, ok, err := e.store.LoadClaim(e.opt.Repo.Name, res.Workflow, res.Number); err == nil && ok {
+				claim.Branch = prev.Branch
+			}
+			_ = e.store.SaveClaim(claim)
+			if perms.Label {
+				// Clear the in-progress label and put the trigger back, so the next tick
+				// finds the job again: a credential failure must not consume the request.
+				_ = e.opt.GitHub.RemoveLabel(context.Background(), e.opt.Repo.Slug, res.Number, e.prof.Issue.InProgressLabel)
+				if res.Workflow == "review" {
+					_ = e.opt.GitHub.RemoveLabel(context.Background(), e.opt.Repo.Slug, res.Number, e.prof.Issue.ReviewInProgressLabel)
+					_ = e.opt.GitHub.EnsureLabel(context.Background(), e.opt.Repo.Slug, e.prof.Issue.ReviewLabel)
+					_ = e.opt.GitHub.AddLabel(context.Background(), e.opt.Repo.Slug, res.Number, e.prof.Issue.ReviewLabel)
+				}
+			}
+			e.logf("%s#%d: %s", res.Workflow, res.Number, claim.Detail)
+			res.State = StateRetrying
+			return res
+		}
+		res.Detail += "\n\nthe runner's GitHub credential is invalid: check GH_TOKEN, or that the token timer is " +
+			"minting one (journalctl -u issuewright-token)"
+	}
+
 	// The same failure twice in a row is not news: it is a loop. The comment says what
 	// went wrong and what unblocks it, and saying it again every tick buries the
 	// conversation it is supposed to serve.
@@ -1461,6 +1520,23 @@ func (e *Engine) blockedWithDetail(res Result, perms workflow.Perms, detail stri
 	}
 	_ = e.store.SaveClaim(claim)
 	return res
+}
+
+// credentialRetries is how many ticks a credential failure retries itself before it
+// becomes a block. Three ticks is ten to fifteen minutes: long enough for a token mint
+// to land, short enough that a genuinely dead credential is still reported.
+const credentialRetries = 3
+
+// isCredentialFailure reports whether an error means GitHub rejected the runner's
+// credential, rather than the job.
+func isCredentialFailure(detail string) bool {
+	d := strings.ToLower(detail)
+	for _, s := range []string{"bad credentials", "http 401", "401 unauthenticated", "requires authentication"} {
+		if strings.Contains(d, s) {
+			return true
+		}
+	}
+	return false
 }
 
 // pruneClosedClaims deletes claims whose issue or pull request is closed or merged.
@@ -1581,6 +1657,81 @@ func (e *Engine) targetClosed(ctx context.Context, c state.Conversation, open ma
 	}
 	merged := strings.EqualFold(pr.State, "MERGED") || strings.EqualFold(pr.State, "CLOSED")
 	return merged, pr.Number
+}
+
+// markPreexisting asks the base branch whether it fails the same way.
+//
+// A red base is not this change's fault, and blocking on it means an unrelated issue
+// can never finish: two of them spent three attempts each learning that main's
+// apps/admin could not install. The probe runs the same command in a standing worktree
+// at origin/<base>, and the answer is cached per base sha so a broken base costs one
+// run, not one per tick.
+func (e *Engine) markPreexisting(ctx context.Context, selected []config.Check, results []checks.Result, log io.Writer) []checks.Result {
+	const maxProbes = 2
+	probes := 0
+	for i := range results {
+		if results[i].OK || results[i].Advisory || i >= len(selected) {
+			continue
+		}
+		if probes >= maxProbes {
+			break
+		}
+		probes++
+		fails, err := e.baseFails(ctx, selected[i], log)
+		if err != nil {
+			e.logf("warning: could not check whether `%s` fails on %s: %v", selected[i].Name, e.prof.BaseBranch, err)
+			continue
+		}
+		if fails {
+			results[i].Preexisting = true
+			e.logf("check `%s` fails on %s too; not blocking on it", selected[i].Name, e.prof.BaseBranch)
+		}
+	}
+	return results
+}
+
+// baseFails reports whether a check fails on origin/<base>, with a cache keyed by the
+// base commit and the check's name.
+func (e *Engine) baseFails(ctx context.Context, c config.Check, log io.Writer) (bool, error) {
+	dir, err := e.wts.EnsureBase(ctx)
+	if err != nil {
+		return false, err
+	}
+	sha, err := e.wts.HeadSHA(ctx, dir)
+	if err != nil {
+		return false, err
+	}
+	cacheDir := filepath.Join(filepath.Dir(e.opt.Agent.Workroot), "state", e.opt.Repo.Name, "base-checks")
+	cachePath := filepath.Join(cacheDir, fmt.Sprintf("%s-%s.json", shortSHA(sha), sanitizeFileName(c.Name)))
+	if raw, err := os.ReadFile(cachePath); err == nil {
+		var cached struct{ Fails bool }
+		if json.Unmarshal(raw, &cached) == nil {
+			return cached.Fails, nil
+		}
+	}
+	fmt.Fprintf(log, "\n# probing whether `%s` fails on %s (%s)\n", c.Name, e.prof.BaseBranch, shortSHA(sha))
+	runner := checks.New(checks.Options{Dir: dir, Log: log})
+	res := runner.RunAll(ctx, []config.Check{c})
+	fails := len(res) > 0 && !res[0].OK
+	if err := os.MkdirAll(cacheDir, 0o755); err == nil {
+		raw, _ := json.Marshal(map[string]any{"check": c.Name, "base": sha, "fails": fails})
+		_ = os.WriteFile(cachePath, raw, 0o644)
+	}
+	return fails, nil
+}
+
+// sanitizeFileName keeps a check name usable as a file name.
+func sanitizeFileName(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_':
+			b.WriteRune(r)
+		default:
+			b.WriteRune('-')
+		}
+	}
+	return b.String()
 }
 
 // cleanupMerged removes worktrees whose PR is merged.
