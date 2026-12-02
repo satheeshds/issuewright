@@ -58,6 +58,8 @@ type Inputs struct {
 	// LastReview is the review this same conversation produced for an earlier
 	// revision of the pull request (review conversations only).
 	LastReview string
+	// BaseNote is what happened when the base branch was merged into the branch.
+	BaseNote string
 	// LastQuestion is what this agent asked before it stopped, when the turn being
 	// built is the answer to it.
 	LastQuestion string
@@ -124,6 +126,7 @@ func interpolate(tmpl string, in Inputs) string {
 		"{{COMMENTS}}", renderComments(in.Comments),
 		"{{OWN_BRANCH}}", ownBranchNote(in.OwnBranch),
 		"{{CONVERSATION_NOTE}}", conversationNote(in.Turn, in.LastQuestion),
+		"{{BASE_NOTE}}", baseNote(in.BaseNote, in.BaseBranch),
 		"{{LAST_REVIEW}}", lastReview(in.LastReview),
 	)
 	return r.Replace(tmpl)
@@ -168,6 +171,16 @@ func conversationNote(turn int, lastQuestion string) string {
 			"\n\nThe comment below is the answer to that question. Treat it as the decision, and carry on from it.")
 	}
 	return b.String()
+}
+
+func baseNote(note, base string) string {
+	if n := strings.TrimSpace(note); n != "" {
+		return n
+	}
+	if base == "" {
+		return "Nothing has moved on the base branch since this branch was cut."
+	}
+	return "`" + base + "` has not moved since this branch was cut."
 }
 
 func lastReview(review string) string {

@@ -42,6 +42,9 @@ type Fake struct {
 	// FailOnce fails the first call matching it, then stops matching: for the races
 	// that are retried, like a push rejected because the branch moved.
 	FailOnce string
+	// FailMessage replaces the failure text, so a test can imitate a specific
+	// transport error — "Bad credentials" is classified differently from a 422.
+	FailMessage string
 	// ReviewRequests lists the PR numbers GitHub would report as
 	// "review-requested:<login>". Empty by default because GitHub refuses to
 	// request review from most App bots — a Fake that returned everything hid a
@@ -66,12 +69,18 @@ func NewFake() *Fake {
 func (f *Fake) record(format string, args ...any) error {
 	line := fmt.Sprintf(format, args...)
 	f.Calls = append(f.Calls, line)
+	fail := func(kind string) error {
+		if f.FailMessage != "" {
+			return fmt.Errorf("%s", f.FailMessage)
+		}
+		return fmt.Errorf("%s: %s", kind, line)
+	}
 	if f.FailOn != "" && strings.HasPrefix(line, f.FailOn) {
-		return fmt.Errorf("fake failure: %s", line)
+		return fail("fake failure")
 	}
 	if f.FailOnce != "" && strings.HasPrefix(line, f.FailOnce) {
 		f.FailOnce = ""
-		return fmt.Errorf("fake failure (once): %s", line)
+		return fail("fake failure (once)")
 	}
 	return nil
 }

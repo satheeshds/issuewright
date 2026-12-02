@@ -92,6 +92,7 @@ func inputs(job workflow.Job) prompts.Inputs {
 		Turn:          job.Turn,
 		LastReview:    job.LastReview,
 		LastQuestion:  job.LastQuestion,
+		BaseNote:      job.BaseNote,
 	}
 }
 

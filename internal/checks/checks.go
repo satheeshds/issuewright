@@ -73,6 +73,10 @@ type Result struct {
 	OK       bool
 	// Advisory failures are reported in the PR body but do not block the run.
 	Advisory bool
+	// Preexisting means the same check fails on the base branch, so the change did
+	// not cause it. It is reported and does not block: a broken main should not eat
+	// an issue's work.
+	Preexisting bool
 	// Failures holds one entry per reason the check failed.
 	Failures []string
 	Duration time.Duration
@@ -201,7 +205,7 @@ func (r *Runner) RunAll(ctx context.Context, selected []config.Check) []Result {
 // but never fail a run.
 func Failed(results []Result) bool {
 	for _, r := range results {
-		if !r.OK && !r.Advisory {
+		if !r.OK && !r.Advisory && !r.Preexisting {
 			return true
 		}
 	}
@@ -218,6 +222,11 @@ func Summary(results []Result) string {
 		switch {
 		case r.OK:
 			fmt.Fprintf(&b, "- ✅ `%s` — %s\n", r.Name, strings.Join(r.Commands, " && "))
+		case r.Preexisting:
+			fmt.Fprintf(&b, "- ⚠️ `%s` (fails on the base branch too — not caused by this change)\n", r.Name)
+			for _, f := range r.Failures {
+				fmt.Fprintf(&b, "  - %s\n", f)
+			}
 		case r.Advisory:
 			fmt.Fprintf(&b, "- ⚠️ `%s` (advisory — the repo's own baseline fails this; it does not block)\n", r.Name)
 			for _, f := range r.Failures {

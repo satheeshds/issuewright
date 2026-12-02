@@ -17,7 +17,9 @@ The issue thread is where the human answers you. What they said most recently:
 ## Where you are
 
 You are in a git worktree at {{WORKDIR}}, on branch `{{BRANCH}}`, which was cut
-from `{{BASE_BRANCH}}`. The branch is yours alone. `{{BASE_BRANCH}}` is
+from `{{BASE_BRANCH}}`.
+
+{{BASE_NOTE}} The branch is yours alone. `{{BASE_BRANCH}}` is
 protected: never check it out, never commit to it, never force-push anything
 except your own branch.
 

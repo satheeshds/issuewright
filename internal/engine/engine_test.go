@@ -1990,3 +1990,127 @@ func TestAnInterruptedWaitingRunKeepsWaiting(t *testing.T) {
 		t.Errorf("waiting for an answer is not blocked: %v", h.gh.Labels[12])
 	}
 }
+
+// A check that fails on the base branch too must not block: two live issues spent
+// three attempts each on a broken apps/admin that had nothing to do with them.
+func TestCheckThatFailsOnTheBaseDoesNotBlock(t *testing.T) {
+	h := newHarness(t)
+	// A check that fails everywhere — on main and on the branch alike.
+	h.profile.Checks = []config.Check{{
+		Name: "admin", Paths: []string{"**"},
+		Run: []string{"sh -c 'echo boom; exit 1'"},
+	}}
+	h.addIssue(12, "Add metrics", "instrument the API")
+	drv := &stubDriver{file: prompts.SummaryFile, content: "## What changed\n- x\n"}
+	e, logs := h.engine(t, drv)
+
+	results, err := e.Tick(context.Background())
+	if err != nil {
+		t.Fatalf("Tick: %v\n%s", err, logs)
+	}
+	var blocked string
+	for _, r := range results {
+		if r.State == StateBlocked {
+			blocked = r.Detail
+		}
+	}
+	if blocked != "" {
+		t.Fatalf("a base-broken check blocked the run: %s\n%s", blocked, logs)
+	}
+	if !strings.Contains(logs.String(), "fails on main too") {
+		t.Errorf("the log should say the check fails on the base:\n%s", logs.String())
+	}
+	// The PR body says so, rather than claiming a green tree.
+	var body string
+	for _, pr := range h.gh.PRs {
+		body = pr.Body
+	}
+	if !strings.Contains(body, "fails on the base branch too") {
+		t.Errorf("the PR body should mark the check pre-existing:\n%s", body)
+	}
+}
+
+// GitHub rejecting the runner's credential is not the job's fault. One review sat on
+// "Bad credentials" for ten hours while the same token was writing again.
+func TestCredentialFailureRetriesBeforeItBlocks(t *testing.T) {
+	h := newHarness(t)
+	prWithHead(t, h, 65, "agent/issue-65")
+	h.gh.ReviewRequests = []int{65}
+	drv := &stubDriver{file: prompts.ReviewFile, content: "## Summary\nfine\n"}
+	e, logs := h.engine(t, drv)
+	tick := h.ticker(t, e, logs)
+
+	// Every publish is rejected the way an expired token is.
+	h.gh.FailOn = "review-inline 65"
+	h.gh.FailMessage = "gh: Bad credentials (HTTP 401)"
+
+	var retries int
+	var blocked string
+	for i := 0; i < credentialRetries+3; i++ {
+		results := tick()
+		var state string
+		for _, r := range results {
+			if r.Workflow == "review" {
+				state = r.State
+			}
+			if r.Workflow == "review" && r.State == StateBlocked {
+				blocked = r.Detail
+			}
+		}
+		switch state {
+		case StateRetrying:
+			retries++
+			for _, c := range h.gh.Comments[65] {
+				if strings.Contains(c, "could not finish") {
+					t.Errorf("a credential retry posted a block comment: %q", c)
+				}
+			}
+			if !hasLabel(h.gh.Labels[65], "review:go") {
+				t.Errorf("the retry must not consume the trigger label: %v", h.gh.Labels[65])
+			}
+		case StateBlocked:
+			i = credentialRetries + 3
+		}
+	}
+	if retries == 0 {
+		t.Fatalf("a credential failure blocked immediately instead of retrying\n%s", logs)
+	}
+	if !strings.Contains(blocked, "credential is invalid") {
+		t.Fatalf("after the retries the block should name the credential, got %q\n%s", blocked, logs)
+	}
+}
+
+// The base branch is merged in before the agent runs, so a long-lived branch is not
+// checked against a tree that main has already fixed.
+func TestTheBaseIsMergedBeforeTheRun(t *testing.T) {
+	h := newHarness(t)
+	h.addIssue(93, "Add metrics", "instrument the API")
+	drv := &stubDriver{file: prompts.SummaryFile, content: "## What changed\n- x\n"}
+	e, logs := h.engine(t, drv)
+	ctx := context.Background()
+	if _, err := e.Tick(ctx); err != nil {
+		t.Fatalf("first Tick: %v\n%s", err, logs)
+	}
+
+	// main moves while the branch exists.
+	other := filepath.Join(t.TempDir(), "base")
+	gitRun(t, filepath.Dir(other), "clone", "-q", h.bare, other)
+	if err := os.WriteFile(filepath.Join(other, "fix.txt"), []byte("fixed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, other, "add", "-A")
+	gitRun(t, other, "commit", "-qm", "fix: on main")
+	gitRun(t, other, "push", "-q", "origin", "main")
+
+	h.gh.IssueComments[93] = []github.Comment{{ID: 9300, Author: "human", Body: "@demo-bot add a test"}}
+	if _, err := e.Tick(ctx); err != nil {
+		t.Fatalf("second Tick: %v\n%s", err, logs)
+	}
+	dir := filepath.Join(h.agent.Workroot, "demo", "issue-93")
+	if _, err := os.Stat(filepath.Join(dir, "fix.txt")); err != nil {
+		t.Errorf("main was not merged into the branch before the run: %v", err)
+	}
+	if !strings.Contains(logs.String(), "merged main into the branch") {
+		t.Errorf("the log should record the merge:\n%s", logs.String())
+	}
+}
